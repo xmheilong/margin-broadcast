@@ -1,0 +1,40 @@
+# ===== 凭据与机密（绝不入库）=====
+feishu_app.json
+feishu_app.json.b64
+.env
+refresh_key.txt
+public_url.txt
+
+# ===== 备份文件 =====
+*.bak
+server.py.bak*
+
+# ===== 运行时产物（每次运行重建，由 Actions artifact 保留 30 天）=====
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+margin_chart.png
+A股成交额市值监控*.png
+A股两融数据可视化.html
+两融快照_*.xlsx
+两融板块监控_*.txt
+*.log
+
+# ===== 系统杂项 =====
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+
+# Python
+.mypy_cache/
+*.egg-info/
+
+# 通用
+.workbuddy/
+.env.*
+!.env.example
+
