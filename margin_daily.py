@@ -1225,7 +1225,10 @@ def main():
             os.path.join(BASE_DIR, "A股成交额市值监控.png"),
             os.path.join(BASE_DIR, "两融历史数据.csv"),
         ) if not os.path.exists(f)]
-        if missing_artifacts and not force:
+        # 注：该自愈仅适用于"产物目录持久存在"的常驻服务。GitHub Actions 每次
+        # 都是干净检出，图表产物按设计不入库，若不禁用会导致周末/节假日无条件
+        # 强制重播上一交易日数据。设 MARGIN_DISABLE_HEAL=1 关闭（工作流已设）。
+        if missing_artifacts and not force and os.environ.get("MARGIN_DISABLE_HEAL") != "1":
             force = True
             print(f"[heal] 产物缺失 {len(missing_artifacts)} 个，强制重建全量产物", file=sys.stderr)
         if trade_date <= last_stored and not force:
