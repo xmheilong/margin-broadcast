@@ -29,6 +29,9 @@ jobs:
   broadcast:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      # 是否配置了飞书 Secrets（secrets 上下文不能直接用于 step 级 if，经 job env 中转）
+      HAS_FEISHU: ${{ secrets.FEISHU_APP_ID != '' }}
     steps:
       - name: 检出代码与累积数据
         uses: actions/checkout@v4
@@ -61,7 +64,7 @@ jobs:
           python margin_daily.py $ARGS | tee run_result.json
 
       - name: 校验结果（推送失败则标红任务）
-        if: ${{ secrets.FEISHU_APP_ID != '' }}
+        if: ${{ env.HAS_FEISHU == 'true' }}
         run: |
           python - <<'PYEOF'
           import json, pathlib, sys
