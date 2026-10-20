@@ -1,0 +1,16 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "margin-broadcast-trigger",
+  "main": "src/index.js",
+  "compatibility_date": "2026-10-01",
+  "observability": true,
+  "triggers": {
+    "crons": ["45 8 * * *"]
+  },
+  "vars": {
+    "GH_OWNER": "xmheilong",
+    "GH_REPO": "margin-broadcast",
+    "GH_WORKFLOW": "broadcast.yml",
+    "GH_REF": "main"
+  }
+}

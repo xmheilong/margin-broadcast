@@ -1,0 +1,115 @@
+name: 两融每日播报
+
+on:
+  schedule:
+    # 北京时间 16:45（UTC+8，中国无夏令时）。两融数据为交易所 T+1 发布，
+    # 16:45 运行时取到的是前一交易日数据（设计如此）。
+    - cron: '45 8 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: '强制完整播报（忽略"无新数据"判断）'
+        type: boolean
+        default: false
+      dry:
+        description: 'dry-run：生成全部产物但跳过飞书推送（验证用）'
+        type: boolean
+        default: false
+
+# 同一时间只允许一个播报任务在跑（Cloudflare Worker 与本 cron 可能同时触发，
+# 后到者排队而非并发；第二个跑起来时数据已入库，走 no_new_data 分支）
+concurrency:
+  group: margin-broadcast
+  cancel-in-progress: false
+
+permissions:
+  contents: write   # 回写累积数据文件
+
+jobs:
+  broadcast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: 检出代码与累积数据
+        uses: actions/checkout@v4
+
+      - name: 安装 Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: 安装中文字体（matplotlib 图表用）
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fonts-noto-cjk
+
+      - name: 安装依赖
+        run: pip install -r requirements.txt
+
+      - name: 运行播报
+        env:
+          FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
+          FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+          FEISHU_CHAT_ID: ${{ secrets.FEISHU_CHAT_ID }}
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+        run: |
+          ARGS=""
+          if [ "${{ inputs.force }}" = "true" ]; then ARGS="$ARGS --force"; fi
+          if [ "${{ inputs.dry }}" = "true" ]; then ARGS="$ARGS --dry-run"; fi
+          echo "运行参数: [${ARGS}]"
+          python margin_daily.py $ARGS | tee run_result.json
+
+      - name: 校验结果（推送失败则标红任务）
+        if: ${{ secrets.FEISHU_APP_ID != '' }}
+        run: |
+          python - <<'PYEOF'
+          import json, pathlib, sys
+          data = None
+          for line in reversed(pathlib.Path("run_result.json").read_text(encoding="utf-8").splitlines()):
+              line = line.strip()
+              if line.startswith("{"):
+                  try:
+                      data = json.loads(line)
+                      break
+                  except json.JSONDecodeError:
+                      continue
+          if data is None:
+              print("::error::未在输出中找到结果 JSON"); sys.exit(1)
+          print("status =", data.get("status"), "| feishu_ok =", data.get("feishu_ok"))
+          if data.get("status") == "error":
+              print("::error::播报流程异常:", data.get("message")); sys.exit(1)
+          # no_new_data（周末/节假日/数据未发布）时的提示消息走 webhook，
+          # 未配置 webhook 不算故障，不拦
+          if data.get("feishu_ok") is False and data.get("status") != "no_new_data":
+              print("::error::飞书推送失败:", data.get("message")); sys.exit(1)
+          print("OK")
+          PYEOF
+
+      - name: 上传产物（保留 30 天，便于回溯/调试）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: broadcast-outputs
+          path: |
+            margin_chart.png
+            A股成交额市值监控*.png
+            A股两融数据可视化.html
+            两融快照_*.xlsx
+            两融板块监控_*.txt
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: 回写累积数据并推送
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config core.quotepath false
+          git add 两融历史数据.csv exchange_mv_history.csv board_turnover_cache.json
+          if git diff --staged --quiet; then
+            echo "累积数据无变化，跳过提交"
+          else
+            git commit -m "data: 播报数据更新 $(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M')"
+            git push
+            echo "数据已回写仓库"
+          fi
