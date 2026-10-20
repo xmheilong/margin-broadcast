@@ -10,35 +10,38 @@ Cloudflare Workers 免费版单次调用 CPU 上限 10ms，Python 运行时不�
 matplotlib/openpyxl 等 C 扩展包 —— 完整流水线（取数 + 绘图 + 表格）跑不了。
 详见仓库根目录 README 的「架构」一节。
 
+## 防重复设计
+
+- Worker 触发前先查 GitHub：今日 16:00（北京时间）之后已有运行记录则跳过
+- 即使两边同时触发（GH cron + Worker），concurrency 组让第二个排队，
+  跑起来时数据已入库，走 `no_new_data` 分支 —— **永远不会双推飞书**
+
 ## 部署步骤
 
-需要 Node.js 环境（本机已有 Node 22，或用 Cloudflare  dashboard 纯网页部署）。
+需要 Node.js（本机已有 Node 22）。全程约 2 分钟。
 
-### 方式 A：wrangler CLI
+### 方式 A：wrangler CLI（推荐）
 
 ```bash
 cd cloudflare-worker
 
-# 1. 安装 wrangler（本机已装 Node 22；不要全局装，用 npx 或本地依赖）
-npm install wrangler        # 或: npx wrangler@latest <命令>
+# 1. 登录 Cloudflare（会打开浏览器授权；wrangler 用 npx 免安装）
+npx wrangler@latest login
 
-# 2. 登录 Cloudflare（会打开浏览器授权）
-npx wrangler login
+# 2. 配置必填 secret：GitHub token
+#    fine-grained token：仅本仓库 + Actions: Read and write
+#    （创建地址：github.com/settings/personal-access-tokens/new）
+npx wrangler@latest secret put GH_PAT
 
-# 3. 配置必填 secret：GitHub token
-#    fine-grained token：本仓库 Actions: write + Contents: read
-#    （或经典 token 勾 repo scope）
-npx wrangler secret put GH_PAT
-
-# 4. 发布（cron 触发器随 wrangler.jsonc 自动生效）
-npx wrangler deploy
+# 3. 发布（cron 触发器随 wrangler.jsonc 自动生效）
+npx wrangler@latest deploy
 ```
 
 ### 方式 B：Cloudflare dashboard（不装 CLI）
 
 1. 登录 Cloudflare → Workers & Pages → Create → Worker → 起名
    `margin-broadcast-trigger` → Deploy 一个占位脚本。
-2. 编辑代码：把 `src/index.js` 全文粘贴进去（HTTP  handlers + `scheduled`）。
+2. 编辑代码：把 `src/index.js` 全文粘贴进去（HTTP handlers + `scheduled`）。
 3. Settings → Variables 添加 **Variables**（非机密）：
    `GH_OWNER` / `GH_REPO` / `GH_WORKFLOW` / `GH_REF`。
 4. Settings → Variables → **Secrets** 添加 `GH_PAT`（GitHub token）。
@@ -50,23 +53,21 @@ npx wrangler deploy
 | 名称 | 类型 | 说明 |
 |---|---|---|
 | `TRIGGER_TOKEN` | Secret | 配置后可用 `GET /trigger?token=xxx` 手动触发一次（验收/补跑） |
-| `SANDBOX_URL` + `SANDBOX_KEY` | Secret | 迁移期兜底：dispatch 失败时 ping 旧沙箱 `/api/refresh`；退役沙箱后可删 |
 
-## 验证
+## 验证（部署后立刻可做，不用等明天）
 
 ```bash
+# 1. 健康检查
 curl https://<worker 域名>/healthz
 # → {"ok":true,"service":"margin-broadcast-trigger",...}
 
-curl "https://<worker 域名>/trigger?token=<TRIGGER_TOKEN>"   # 手动触发一次
+# 2. 空跑验收：走完整链路（Worker → GitHub API → Runner 全流程），
+#    但不推飞书、不改播报节奏。GitHub Actions 页面随之出现一次 dry-run 运行
+curl "https://<worker 域名>/trigger?token=<TRIGGER_TOKEN>&dry=1"
 # → {"at":"...","skipped":false,"gh":{"status":204,"ok":true},...}
+
+# 3. （可选）补跑一次真实播报（会推飞书）：
+curl "https://<worker 域名>/trigger?token=<TRIGGER_TOKEN>"
 ```
 
-GitHub 侧随后可在 Actions 页面看到 `两融每日播报` 的一次运行。
-
-## 本地开发/试跑（不部署）
-
-```bash
-npx wrangler dev --test-scheduled   # 本地起服务，可用 curl 触发
-curl "http://localhost:8787/__scheduled?cron=45+8+*+*+*"   # 模拟 cron 触发
-```
+明天 16:45（北京时间）起，GH cron 与 Worker 双保险自动播报。

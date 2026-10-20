@@ -6,7 +6,6 @@
  *      —— 有则跳过（避免与 GitHub 自己的 cron 重复触发）
  *   2. 没有则调 GitHub API workflow_dispatch 启动 broadcast.yml，
  *      真正干活的是 GitHub Runner 上的 Python 流水线（取数 + 图表 + 飞书推送）
- *   3. dispatch 失败时（可选）回退 ping 旧沙箱 /api/refresh 保底
  *
  * 为什么 Worker 只做触发器、不跑完整流水线：
  *   Cloudflare Workers 免费版单次调用 CPU 上限 10ms，且 Python 运行时
@@ -14,11 +13,10 @@
  *   取数 + 绘图 + 表格的完整流水线无法在 Worker 内运行。
  *
  * Secrets（wrangler secret put <NAME>）：
- *   GH_PAT          必填。GitHub fine-grained token（Actions: write + Contents: read），
- *                   或经典 token（repo scope）。用于调 workflow_dispatch API。
- *   TRIGGER_TOKEN   选填。配置后 GET /trigger?token=xxx 可手动触发一次（验收用）。
- *   SANDBOX_URL     选填。旧沙箱地址（迁移期兜底），如 https://xxx.app.workbuddy.host
- *   SANDBOX_KEY     选填。旧沙箱 refresh 口令。两者都配置才启用兜底 ping。
+ *   GH_PAT          必填。GitHub fine-grained token（仅本仓库，Actions: Read and write）。
+ *                   用于查询运行记录 + 调 workflow_dispatch API。
+ *   TRIGGER_TOKEN   选填。配置后 GET /trigger?token=xxx[&dry=1][&force=1]
+ *                   可手动触发一次（验收/补跑；dry=1 时不推飞书）
  *
  * Vars（wrangler.jsonc，非机密）：
  *   GH_OWNER / GH_REPO / GH_WORKFLOW / GH_REF
@@ -52,20 +50,29 @@ async function listRecentRuns(env) {
   return j.workflow_runs || [];
 }
 
-async function dispatchWorkflow(env) {
+async function dispatchWorkflow(env, opts = {}) {
   const url = `${GH_API}/repos/${env.GH_OWNER}/${env.GH_REPO}/actions/workflows/${env.GH_WORKFLOW}/dispatches`;
+  // boolean 类型 inputs 经 API 传字符串 "true"/"false"（与 gh CLI 行为一致，实测可用）
+  const body = {
+    ref: env.GH_REF || "main",
+    inputs: {
+      force: opts.force ? "true" : "false",
+      dry: opts.dry ? "true" : "false",
+    },
+  };
   const resp = await fetch(url, {
     method: "POST",
     headers: ghHeaders(env),
-    body: JSON.stringify({ ref: env.GH_REF || "main" }),
+    body: JSON.stringify(body),
   });
   // 204 = 已接受； GitHub 对同一 ref 的重复 dispatch 也返回 204
   return { status: resp.status, ok: resp.status === 204, body: resp.ok ? "" : (await resp.text()).slice(0, 300) };
 }
 
-/** 执行一次触发逻辑（cron 与 /trigger 共用）。返回结构化结果。 */
-async function doTrigger(env) {
-  const out = { at: new Date().toISOString(), skipped: false, gh: null, sandbox: null };
+/** 执行一次触发逻辑（cron 与 /trigger 共用）。返回结构化结果。
+ *  opts.dry / opts.force 仅 /trigger 手动触发时可按需传入；cron 走默认（真实播报）。 */
+async function doTrigger(env, opts = {}) {
+  const out = { at: new Date().toISOString(), skipped: false, gh: null };
 
   // 1) 今日是否已触发过（16:00 北京时间之后有运行记录就跳过，防重复）
   try {
@@ -84,20 +91,9 @@ async function doTrigger(env) {
 
   // 2) dispatch GitHub Actions
   try {
-    out.gh = await dispatchWorkflow(env);
+    out.gh = await dispatchWorkflow(env, opts);
   } catch (e) {
     out.gh = { ok: false, error: String(e) };
-  }
-
-  // 3) 可选兜底：dispatch 失败时 ping 旧沙箱 refresh（迁移期用）
-  if (!(out.gh && out.gh.ok) && env.SANDBOX_URL && env.SANDBOX_KEY) {
-    try {
-      const u = `${env.SANDBOX_URL.replace(/\/+$/, "")}/api/refresh?key=${encodeURIComponent(env.SANDBOX_KEY)}&force=1`;
-      const resp = await fetch(u, { headers: { "User-Agent": "margin-broadcast-worker" } });
-      out.sandbox = { status: resp.status };
-    } catch (e) {
-      out.sandbox = { error: String(e) };
-    }
   }
   return out;
 }
@@ -130,7 +126,10 @@ export default {
       if (url.searchParams.get("token") !== env.TRIGGER_TOKEN) {
         return Response.json({ ok: false, error: "token 不正确" }, { status: 403 });
       }
-      const result = await doTrigger(env);
+      // dry=1：空跑（生成产物但不推飞书）；force=1：强制完整播报
+      const dry = /^(1|true)$/i.test(url.searchParams.get("dry") || "");
+      const force = /^(1|true)$/i.test(url.searchParams.get("force") || "");
+      const result = await doTrigger(env, { dry, force });
       return Response.json(result);
     }
 
