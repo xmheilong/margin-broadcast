@@ -57,6 +57,7 @@ jobs:
           FEISHU_CHAT_ID: ${{ secrets.FEISHU_CHAT_ID }}
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
         run: |
+          set -o pipefail   # 让 | tee 不掩蔽 python 的退出码
           ARGS=""
           if [ "${{ inputs.force }}" = "true" ]; then ARGS="$ARGS --force"; fi
           if [ "${{ inputs.dry }}" = "true" ]; then ARGS="$ARGS --dry-run"; fi
