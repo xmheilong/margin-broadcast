@@ -4,18 +4,25 @@
 两融每日播报 — 本机备用触发器（由 Windows 计划任务 MarginBroadcastBackup 调用）
 
 存在意义：GitHub Actions 的 cron 存在排队延迟甚至静默不触发的风险，
-而"手动触发"会忘。本脚本用操作系统级计划任务（每天 17:30 北京时间）兜底：
+而"手动触发"会忘。本脚本用操作系统级计划任务（每天 22:30 北京时间）兜底：
 
-  1. 查 GitHub Actions：今日 16:00（北京时间）之后是否已有「成功完成」的播报运行
-     —— 有则主链路（GH cron）已生效，静默退出
-  2. 没有 → 调 gh CLI dispatch 同一个工作流（执行仍在 GitHub Runner，已实测可用）
-     —— 若走到这一步，说明 GH cron 没响，发一条飞书 webhook 告知用户
-  3. dispatch 本身失败（gh 认证过期等）→ 最后兜底：本机直接跑完整流水线，
+  1. 查「该播的播了没」：直连东财取交易所口径的最新两融交易日，再读仓库里
+     两融历史数据.csv 的最后一行日期；两者相等（或仓库更新）说明已播报过，静默退出
+     —— 注意这里判的是**结果**不是运行记录：no_new_data 空跑在 GitHub 眼里也是
+     success，若按运行记录判断会把「数据还没发布时的空转」误认为已播报，导致
+     当天真数据发布后反而没人管
+  2. 该播未播 → 调 gh CLI dispatch 同一个工作流（执行仍在 GitHub Runner），
+     dispatch 后轮询确认确实产生了新运行（防 API 返回成功但实际未启动），
+     确认后发一条飞书 webhook 告知用户
+  3. dispatch 失败或未产生运行（gh 认证过期等）→ 最后兜底：本机直接跑完整流水线，
      跑完把三份累积数据经 GitHub API 脚本回传仓库（git 传输被本机代理拦）
+
+调度时点：本任务应在北京时间 22:30 之后执行（数据通常傍晚至夜间发布）。
+判据幂等，一晚跑多次无害——第一次补完后，后续几次会自动静默退出。
 
 用法：
     python nightly.py                  # 计划任务默认调用（无需参数）
-    python nightly.py --ignore-today   # 无视"今日已运行"检查，强制走 dispatch（测试用）
+    python nightly.py --ignore-today   # 无视「已播报」检查，强制走 dispatch（测试用）
     python nightly.py --local-only     # 跳过检查与 dispatch，直接本机跑流水线（测试兜底用）
 
 日志：同目录 nightly.log（追加）
@@ -28,6 +35,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import urllib.parse
 import urllib.request
 
@@ -38,6 +46,12 @@ ENV_LOCAL = os.path.join(BASE, ".env.local")
 REPO = "xmheilong/margin-broadcast"
 WORKFLOW = "broadcast.yml"
 REF = "main"
+
+# 东财数据中心：取交易所口径的最新两融交易日（判断「该播的播了没」）
+DATACENTER_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+
+# 累积数据主文件（最后一行日期 = 最近一次真实播报的数据日期）
+CSV_NAME = "两融历史数据.csv"
 
 # gh CLI 绝对路径（计划任务环境的 PATH 可能与交互 shell 不同，不依赖 PATH）
 GH_CANDIDATES = [
@@ -55,7 +69,7 @@ PUSH_SCRIPT = os.path.join(
 )
 
 # 三份累积数据（本机兜底跑完后需回传仓库）
-DATA_FILES = ["两融历史数据.csv", "exchange_mv_history.csv", "board_turnover_cache.json"]
+DATA_FILES = [CSV_NAME, "exchange_mv_history.csv", "board_turnover_cache.json"]
 
 
 def log(msg):
@@ -100,34 +114,74 @@ def run(cmd, timeout=300):
     )
 
 
-def today_window_start():
-    """今日 16:00（北京时间 = UTC 08:00）对应的 UTC 时刻。
-    cron 16:45(UTC 08:45) 触发时，UTC 日期与北京时间同日，直接拼当日 08:00。"""
-    now = datetime.datetime.now(datetime.timezone.utc)
-    return datetime.datetime(now.year, now.month, now.day, 8, 0, 0, tzinfo=datetime.timezone.utc)
+def fetch_latest_margin_date():
+    """直连东财数据中心取两融最新交易日（交易所口径）。
+
+    不依赖 GitHub、不依赖 astock 模块——本机兜底时依赖越少越好。
+    返回 'YYYY-MM-DD'。
+    """
+    params = urllib.parse.urlencode({
+        "reportName": "RPTA_RZRQ_LSHJ",
+        "columns": "ALL",
+        "filter": "",
+        "pageNumber": "1",
+        "pageSize": "3",
+        "sortColumns": "dim_date",
+        "sortTypes": "-1",
+        "source": "WEB",
+        "client": "WEB",
+    })
+    req = urllib.request.Request(
+        DATACENTER_URL + "?" + params,
+        headers={"User-Agent": "Mozilla/5.0", "Referer": "https://data.eastmoney.com/"},
+    )
+    raw = urllib.request.urlopen(req, timeout=25).read().decode("utf-8")
+    data = (json.loads(raw).get("result") or {}).get("data") or []
+    if not data:
+        raise RuntimeError("东财两融接口未返回数据")
+    return str(data[0]["DIM_DATE"])[:10]
 
 
-def gh_success_runs_today(gh):
-    """今日 16:00(北京)之后成功完成的播报运行（created_at 列表）"""
+def fetch_repo_last_stored_date(gh):
+    """读仓库里累积数据 两融历史数据.csv 的最后一行日期（= 最近一次真实播报的日期）。
+
+    走 contents API（本机 git fetch 被代理拦）。文件不存在返回 ''。
+    """
+    enc = urllib.parse.quote(CSV_NAME)
     out = run([
-        gh, "api", "repos/{}/actions/workflows/{}/runs?per_page=30".format(REPO, WORKFLOW),
-        "--jq", ".workflow_runs[] | [.created_at, .status, .conclusion] | @csv",
+        gh, "api", "repos/{}/contents/{}?ref={}".format(REPO, enc, REF),
+        "--jq", ".content",
     ])
     if out.returncode != 0:
-        raise RuntimeError("gh api 查询运行失败: {}".format((out.stderr or out.stdout).strip()[:200]))
-    window = today_window_start()
-    ok = []
-    for line in out.stdout.splitlines():
-        parts = [p.strip().strip('"') for p in line.split(",")]
-        if len(parts) < 3:
-            continue
-        try:
-            created = datetime.datetime.fromisoformat(parts[0].replace("Z", "+00:00"))
-        except ValueError:
-            continue
-        if created >= window and parts[1] == "completed" and parts[2] == "success":
-            ok.append(parts[0])
-    return ok
+        msg = (out.stderr or out.stdout).strip()
+        # 文件不存在（404）视为从未播报过
+        if "404" in msg or "Not Found" in msg:
+            return ""
+        raise RuntimeError("读取仓库累积数据失败: {}".format(msg[:200]))
+    raw = base64.b64decode("".join(out.stdout.split())).decode("utf-8-sig", errors="replace")
+    dates = []
+    for line in raw.strip().splitlines()[1:]:      # 跳过表头
+        cell = line.split(",")[0].strip()
+        if len(cell) == 10 and cell[4] == "-":
+            dates.append(cell)
+    return max(dates) if dates else ""
+
+
+def is_already_broadcast(gh):
+    """该播的播了没。
+
+    判「结果」而非「运行记录」：比较交易所最新两融交易日 与 仓库累积数据最后日期。
+    仓库 >= 交易所最新 → 已播报。这样 no_new_data 空跑不会被误认成已播报。
+    返回 (bool, 说明)
+    """
+    latest = fetch_latest_margin_date()
+    stored = fetch_repo_last_stored_date(gh)
+    if not stored:
+        return False, "仓库无累积数据（从未播报过），最新交易日 {}".format(latest)
+    if stored >= latest:
+        return True, "已播报：仓库最新 {} / 交易所最新 {}".format(stored, latest)
+    return False, "未播报：仓库最新 {} / 交易所最新 {}".format(stored, latest)
+
 
 
 def gh_dispatch(gh, dry=False):
@@ -139,6 +193,35 @@ def gh_dispatch(gh, dry=False):
         raise RuntimeError(
             "gh workflow run 失败: {}".format((out.stderr or out.stdout).strip()[:300])
         )
+
+
+def gh_new_run_id(gh, since_utc, timeout=90):
+    """dispatch 后轮询确认真的产生了新运行（防 API 返回成功但 Actions 未启动）。
+
+    since_utc: dispatch 之前的当前时刻；created_at >= 它即视为本次新产生的运行。
+    返回 run id；超时未出现抛异常（调用方据此转本机兜底）。
+    """
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        out = run([
+            gh, "api",
+            "repos/{}/actions/workflows/{}/runs?per_page=5".format(REPO, WORKFLOW),
+            "--jq", ".workflow_runs[] | [.id, .created_at, .event] | @csv",
+        ])
+        if out.returncode == 0:
+            for line in out.stdout.splitlines():
+                parts = [p.strip().strip('"') for p in line.split(",")]
+                if len(parts) < 3:
+                    continue
+                try:
+                    created = datetime.datetime.fromisoformat(parts[1].replace("Z", "+00:00"))
+                except ValueError:
+                    continue
+                if created >= since_utc:
+                    return parts[0]
+        time.sleep(10)
+    raise RuntimeError("dispatch 后 {}s 内未见新运行（可能 API 假成功）".format(timeout))
+
 
 
 def load_env_local():
@@ -223,9 +306,10 @@ def run_local_pipeline():
 
 def main():
     parser = argparse.ArgumentParser(description="两融播报本机备用触发器")
-    parser.add_argument("--ignore-today", action="store_true", help="无视今日已运行检查，强制 dispatch（测试用）")
+    parser.add_argument("--ignore-today", action="store_true", help="无视「已播报」检查，强制 dispatch（测试用）")
     parser.add_argument("--local-only", action="store_true", help="跳过检查与 dispatch，直接本机跑流水线（测试用）")
     parser.add_argument("--dry", action="store_true", help="dispatch 时加 dry-run（测试用）")
+    parser.add_argument("--check", action="store_true", help="只检查该播的播了没，不触发（排查用）")
     args = parser.parse_args()
 
     clean_env()
@@ -235,8 +319,18 @@ def main():
         log("错误：未找到 gh CLI（{}）".format(GH_CANDIDATES))
         return 2
 
-    log("=== nightly 启动 ignore_today={} local_only={} dry={} ===".format(
-        args.ignore_today, args.local_only, args.dry))
+    log("=== nightly 启动 ignore_today={} local_only={} dry={} check={} ===".format(
+        args.ignore_today, args.local_only, args.dry, args.check))
+
+    # 排查开关：只报告状态，不触发任何动作
+    if args.check:
+        try:
+            done, why = is_already_broadcast(gh)
+            log("检查结果：{} → {}".format("已播报" if done else "未播报", why))
+            return 0 if done else 1
+        except Exception as e:
+            log("!!! 检查失败: {}".format(e))
+            return 2
 
     # 测试开关：直接本机跑流水线
     if args.local_only:
@@ -248,37 +342,45 @@ def main():
             log("!!! local-only 失败: {}".format(e))
             return 1
 
-    # 1) 今日是否已成功播报过
+    # 1) 该播的播了没（判「仓库累积数据是否已跟上交易所最新交易日」）
     if not args.ignore_today:
         try:
-            runs = gh_success_runs_today(gh)
+            done, why = is_already_broadcast(gh)
         except Exception as e:
-            # 查询失败不拦截，继续尝试 dispatch（宁可重复也别漏）
-            log("查询今日运行失败（继续 dispatch）: {}".format(e))
-            runs = []
-        if runs:
-            log("今日 16:00(北京)后已有成功运行 {} 个，主链路正常，退出".format(len(runs)))
+            # 判据查询失败不拦截，继续尝试 dispatch（宁可重复也别漏；重复由
+            # margin_daily.py 的 no_new_data 分支自然消化，不会双推）
+            log("查询播报状态失败（继续 dispatch）: {}".format(e))
+            done, why = False, ""
+        if done:
+            log("{}，主链路正常，退出".format(why))
             return 0
-        log("今日无成功播报运行，进入补位流程")
+        log("{}，进入补位流程".format(why or "状态未知"))
 
-    # 2) 补位：dispatch 到 GitHub Runner 执行
+    # 2) 补位：dispatch 到 GitHub Runner 执行，并确认真的跑起来了
     try:
+        since = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
         gh_dispatch(gh, dry=args.dry)
         log("已 dispatch 工作流 {}（执行在 GitHub Runner）".format(WORKFLOW))
+        try:
+            run_id = gh_new_run_id(gh, since, timeout=90)
+            log("已确认新运行 id={}".format(run_id))
+        except Exception as e:
+            # dispatch 返回成功但没产生运行 —— 假成功，转本机兜底
+            raise RuntimeError(str(e))
         if not args.dry:
             feishu_notify(
-                "【两融播报·补位提醒】今日 GitHub cron 未自动触发，已由本机备用触发器"
-                "（Windows 计划任务 17:30）代为启动，播报将稍后到达。"
+                "【两融播报·补位提醒】GitHub 今日未按时播报，已由本机备用触发器"
+                "（计划任务 22:30）代为启动，播报将稍后到达。"
             )
         return 0
     except Exception as e:
-        log("dispatch 失败，转入本机兜底: {}".format(e))
+        log("dispatch 未生效，转入本机兜底: {}".format(e))
 
     # 3) 最后兜底：本机跑完整流水线
     try:
         run_local_pipeline()
         feishu_notify(
-            "【两融播报·本机兜底】dispatch 失败，已改由本机直接执行完整流水线并完成播报。"
+            "【两融播报·本机兜底】GitHub 侧未能启动，已改由本机直接执行完整流水线并完成播报。"
         )
         log("=== 本机兜底完成 ===")
         return 0

@@ -56,6 +56,8 @@ Workers 免费版单次调用 **CPU 上限 10ms**，Python 运行时（Pyodide/W
 ```
 ├── margin_daily.py          # 主脚本：取数 + 图表 + 产物 + 飞书推送
 ├── feishu_app.py            # 飞书自建应用通道（图文消息）
+├── nightly.py               # 本机备用触发器（Windows 计划任务 22:30 调用）
+├── deploy_local_task.ps1    # 注册上面那个计划任务的脚本（需手动执行一次）
 ├── lib/
 │   ├── astock.py            # astock shim（东财/腾讯数据层）
 │   └── _astock_impl.py      # astock 真身（自包含，无外部路径依赖）
@@ -64,7 +66,38 @@ Workers 免费版单次调用 **CPU 上限 10ms**，Python 运行时（Pyodide/W
 ├── exchange_mv_history.csv  # 累积数据：交易所成交额/总市值 1116 个交易日（勿手删）
 ├── board_turnover_cache.json# 板块成交额滚动缓存（7 天）
 ├── .github/workflows/broadcast.yml   # GitHub Actions 定时工作流
-└── cloudflare-worker/       # Cloudflare Worker 触发器（wrangler 项目）
+└── cloudflare-worker/       # Cloudflare Worker 触发器（wrangler 项目，未部署）
+```
+
+## 备用触发器（本机，可选）
+
+GitHub 免费仓的 `schedule` 存在排队延迟（实测晚到 5 小时以上），甚至可能静默跳过。
+`nightly.py` 提供本机兜底，三级递进：
+
+1. **判「该播的播了没」**——直连东财取交易所最新两融交易日，与仓库
+   `两融历史数据.csv` 最后一行日期比对。仓库没跟上 → 该播未播。
+   注意判的是**结果**不是运行记录：`no_new_data` 空跑在 GitHub 眼里也是 success，
+   按运行记录判断会把「数据未发布时的空转」误认成已播报。
+2. **dispatch 到 GitHub Runner**，并轮询确认确实产生了新运行（防 API 返回成功
+   但 Actions 未启动的假成功）；确认后发飞书 webhook 提醒。
+3. **本机跑完整流水线**——dispatch 未生效时的最后兜底，跑完经 GitHub API
+   回传累积数据（本机 git 传输被代理拦）。
+
+部署：
+
+```powershell
+# 以当前用户执行，无需管理员权限
+.\deploy_local_task.ps1
+```
+
+时间定在 **22:30**：交易所 T+1 两融数据通常傍晚至夜间发布，此时必有数据；
+且与 GitHub 常延迟到 ~22:00 的运行形成互补而非撞车。判据幂等，一晚多次运行无害。
+
+排查：
+
+```bash
+python nightly.py --check    # 只报告状态，不触发任何动作
+python nightly.py --dry      # dispatch 时带 dry-run（不推飞书）
 ```
 
 ## Secrets 配置（GitHub → Settings → Secrets and variables → Actions → New repository secret）
