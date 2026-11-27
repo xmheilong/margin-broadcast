@@ -25,13 +25,17 @@ SUPERFILE_URL = "https://d.pcs.baidu.com/rest/2.0/pcs/superfile2"
 
 
 def api_post_json(url, token, payload, retries=3):
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    # 百度 xpan precreate/create 实际接受 form-urlencoded；block_list 需是 JSON 数组字符串。
+    form = dict(payload)
+    if "block_list" in form:
+        form["block_list"] = json.dumps(form["block_list"], ensure_ascii=False)
+    body = urllib.parse.urlencode(form).encode("utf-8")
     last = None
     for attempt in range(retries):
         req = urllib.request.Request(
             f"{url}&access_token={urllib.parse.quote(token)}",
             data=body,
-            headers={"Content-Type": "application/json", "User-Agent": "margin-broadcast-upload"},
+            headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": "margin-broadcast-upload"},
             method="POST",
         )
         try:
