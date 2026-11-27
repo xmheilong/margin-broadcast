@@ -8,7 +8,7 @@
     { "binding": "LOG", "id": "b377949ec13e4547a36ab4e74f85d643" }
   ],
   "triggers": {
-    "crons": ["*/2 * * * *"]
+    "crons": ["45 8 * * *"]
   },
   "vars": {
     "GH_OWNER": "xmheilong",

@@ -41,7 +41,10 @@ function todayWindowStartUtc(now = new Date()) {
 }
 
 async function listRecentRuns(env) {
-  const url = `${GH_API}/repos/${env.GH_OWNER}/${env.GH_REPO}/actions/workflows/${env.GH_WORKFLOW}/runs?per_page=10`;
+  // per_page=1：runs 按 created_at 倒序，只需最近一条即可判断「今日 16:00 后是否已跑过」。
+  // 免费层 scheduled CPU 上限 10ms，解析 10 条 run 的完整 JSON（~60KB）会耗尽配额，
+  // 导致 dispatch 之后的 KV/心跳留痕被掐断——必须把响应体缩到最小。
+  const url = `${GH_API}/repos/${env.GH_OWNER}/${env.GH_REPO}/actions/workflows/${env.GH_WORKFLOW}/runs?per_page=1`;
   const resp = await fetch(url, { headers: ghHeaders(env) });
   if (!resp.ok) {
     throw new Error(`列出工作流运行失败 HTTP ${resp.status}: ${(await resp.text()).slice(0, 200)}`);
