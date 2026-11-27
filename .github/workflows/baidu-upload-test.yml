@@ -30,13 +30,15 @@ jobs:
           ENCODED_PATH=$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe="/"))' "$REMOTE_PATH")
           echo "上传目标: /apps/${APP_DIR}/test/README.md"
 
-          RESP=$(curl -sS --fail-with-body \
+          HTTP_CODE=$(curl -sS -o resp.json -w "%{http_code}" \
             -F "file=@README.md" \
             "https://pcs.baidu.com/rest/2.0/pcs/file?method=upload&access_token=${BAIDU_ACCESS_TOKEN}&path=${ENCODED_PATH}&ondup=newcopy")
+          echo "HTTP 状态码: $HTTP_CODE"
+          cat resp.json; echo
 
-          echo "$RESP" | python3 -c '
+          python3 -c '
           import json, sys
-          d = json.load(sys.stdin)
+          d = json.load(open("resp.json", encoding="utf-8"))
           if "error" in d:
               print("::error::上传失败:", d.get("error"), d.get("error_description", ""))
               sys.exit(1)
