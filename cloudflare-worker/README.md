@@ -16,9 +16,18 @@ matplotlib/openpyxl 等 C 扩展包 —— 完整流水线（取数 + 绘图 + �
 - 即使两边同时触发（GH cron + Worker），concurrency 组让第二个排队，
   跑起来时数据已入库，走 `no_new_data` 分支 —— **永远不会双推飞书**
 
+## 当前线上状态（2026-11-27 部署）
+
+- Worker：`margin-broadcast-trigger`，线上 `https://margin-broadcast-trigger.forestcity.workers.dev`
+- cron：`45 8 * * *`（UTC = 北京时间 16:45），由 `wrangler.jsonc` 随部署自动生效
+- Secrets：`GH_PAT`（classic token，repo + workflow scope）、`TRIGGER_TOKEN`（手动验收用）
+- 版本 ID：`dbe53670-61b2-4e2f-b62b-d63652cef653`
+- 凭据用的是 wrangler OAuth 登录态（`workers:write` 等 scope）；环境变量里的 `CLOUDFLARE_API_TOKEN` 只有读权限，不能用于部署
+- 注意：`observability` 在新版 wrangler（4.x）必须是对象 `{ "enabled": true }`，不能写 `true`
+
 ## 部署步骤
 
-需要 Node.js（本机已有 Node 22）。全程约 2 分钟。
+需要 Node.js ≥ 22（本机 `~/.nvm/versions/node/v24.22.3/bin`）。全程约 2 分钟。
 
 ### 方式 A：wrangler CLI（推荐）
 

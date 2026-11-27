@@ -1,0 +1,40 @@
+name: Worker 心跳探针
+
+# Cloudflare Worker 的 scheduled 每次执行完都会 dispatch 本工作流。
+# 这是 GitHub Actions 侧的「活着」信号：无论 cron 正常播报、跳过还是出错，
+# 本工作流都会留下一条运行记录（status / detail / at 三个输入）。
+# 用于绕开 wrangler tail（本机连不上 Cloudflare WebSocket）与 workers.dev 域名污染。
+
+on:
+  workflow_dispatch:
+    inputs:
+      status:
+        description: '触发状态（dispatched-ok / skipped / dispatch-failed / error）'
+        type: string
+        default: 'unknown'
+      detail:
+        description: '结果摘要（HTTP 状态码 / 异常信息）'
+        type: string
+        default: ''
+      at:
+        description: 'Worker 执行时间（UTC）'
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      STATUS: ${{ inputs.status }}
+      DETAIL: ${{ inputs.detail }}
+      AT: ${{ inputs.at }}
+    steps:
+      - name: 记录心跳
+        run: |
+          TZ=Asia/Shanghai date '+北京时间 %F %T'
+          echo "worker scheduled 心跳: status=$STATUS at=$AT"
+          echo "detail: $DETAIL"

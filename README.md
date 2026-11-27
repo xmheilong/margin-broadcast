@@ -66,7 +66,7 @@ Workers 免费版单次调用 **CPU 上限 10ms**，Python 运行时（Pyodide/W
 ├── exchange_mv_history.csv  # 累积数据：交易所成交额/总市值 1116 个交易日（勿手删）
 ├── board_turnover_cache.json# 板块成交额滚动缓存（7 天）
 ├── .github/workflows/broadcast.yml   # GitHub Actions 定时工作流
-└── cloudflare-worker/       # Cloudflare Worker 触发器（wrangler 项目，未部署）
+└── cloudflare-worker/       # Cloudflare Worker 触发器（已部署 margin-broadcast-trigger）
 ```
 
 ## 备用触发器（本机，可选）

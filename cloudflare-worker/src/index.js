@@ -98,11 +98,63 @@ async function doTrigger(env, opts = {}) {
   return out;
 }
 
+/** KV 执行记录：状态编码进 key 名（REST keys 接口可读，value 接口不可靠）。
+ *  形如 hb-dispatched-ok-2026-11-27-08-45。无 LOG 绑定时静默跳过。 */
+async function recordKv(env, status) {
+  if (!env || !env.LOG) return;
+  const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-");
+  try {
+    await env.LOG.put(`hb-${status}-${stamp}`, "1");
+  } catch (e) {
+    console.log("kv-err", String(e));
+  }
+}
+
+/** probe.yml 心跳：Actions 侧留痕，绕开 tail / workers.dev 不可达。 */
+async function sendHeartbeat(env, status, detail) {
+  const url = `${GH_API}/repos/${env.GH_OWNER}/${env.GH_REPO}/actions/workflows/probe.yml/dispatches`;
+  const body = {
+    ref: env.GH_REF || "main",
+    inputs: {
+      status,
+      detail: String(detail || "").slice(0, 480),
+      at: new Date().toISOString(),
+    },
+  };
+  try {
+    const resp = await fetch(url, { method: "POST", headers: ghHeaders(env), body: JSON.stringify(body) });
+    console.log("heartbeat", resp.status);
+  } catch (e) {
+    console.log("heartbeat-err", String(e));
+  }
+}
+
 export default {
   /** Cron Trigger：每个交易日 UTC 08:45 = 北京时间 16:45 */
   async scheduled(event, env, ctx) {
-    const result = await doTrigger(env);
-    console.log(JSON.stringify({ event: "scheduled", cron: event.cron, ...result }));
+    ctx.waitUntil((async () => {
+      let status, detail;
+      try {
+        const result = await doTrigger(env);
+        if (result.skipped) {
+          status = "skipped";
+          detail = (result.gh && result.gh.note) || "";
+        } else if (result.gh && result.gh.ok) {
+          status = "dispatched-ok";
+          detail = `gh=${result.gh.status}`;
+        } else {
+          status = "dispatch-failed";
+          detail = JSON.stringify(result.gh || {}).slice(0, 400);
+        }
+        console.log(JSON.stringify({ event: "scheduled", cron: event.cron, status, detail }));
+      } catch (e) {
+        status = "error";
+        detail = String((e && (e.stack || e.message)) || e).slice(0, 400);
+        console.error(JSON.stringify({ event: "scheduled", cron: event.cron, status, detail }));
+      }
+      await recordKv(env, status);
+      await sendHeartbeat(env, status, detail);
+    })());
   },
 
   /** HTTP：健康检查 + 手动触发（需配置 TRIGGER_TOKEN） */

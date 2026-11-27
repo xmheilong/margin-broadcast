@@ -3,9 +3,12 @@
   "name": "margin-broadcast-trigger",
   "main": "src/index.js",
   "compatibility_date": "2026-10-01",
-  "observability": true,
+  "observability": { "enabled": true },
+  "kv_namespaces": [
+    { "binding": "LOG", "id": "b377949ec13e4547a36ab4e74f85d643" }
+  ],
   "triggers": {
-    "crons": ["45 8 * * *"]
+    "crons": ["*/2 * * * *"]
   },
   "vars": {
     "GH_OWNER": "xmheilong",

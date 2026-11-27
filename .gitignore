@@ -2,6 +2,8 @@
 feishu_app.json
 feishu_app.json.b64
 .env
+.dev.vars
+.wrangler/
 refresh_key.txt
 public_url.txt
 
