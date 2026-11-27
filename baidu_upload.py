@@ -24,7 +24,7 @@ CREATE_URL = "https://pan.baidu.com/rest/2.0/xpan/file?method=create"
 SUPERFILE_URL = "https://d.pcs.baidu.com/rest/2.0/pcs/superfile2"
 
 
-def api_post_json(url, token, payload, retries=3):
+def api_post_json(url, token, payload, retries=2, timeout=30):
     # 百度 xpan precreate/create 实际接受 form-urlencoded；block_list 需是 JSON 数组字符串。
     form = dict(payload)
     if "block_list" in form:
@@ -39,19 +39,20 @@ def api_post_json(url, token, payload, retries=3):
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             if data.get("errno", 0) != 0:
                 raise RuntimeError(f"API {url.split('method=')[-1]} 返回 errno={data.get('errno')}: {data}")
             return data
         except (urllib.error.URLError, TimeoutError) as e:
             last = e
+            print(f"  [warn] {url.split('method=')[-1]} 第 {attempt + 1}/{retries} 次失败: {str(e)[:80]}", flush=True)
             if attempt < retries - 1:
                 time.sleep(2 ** attempt)
     raise RuntimeError(f"API {url} 网络失败（重试 {retries} 次）: {last}")
 
 
-def upload_part(token, remote_path, uploadid, partseq, chunk, retries=3):
+def upload_part(token, remote_path, uploadid, partseq, chunk, retries=2, timeout=30):
     params = urllib.parse.urlencode({
         "method": "upload",
         "access_token": token,
@@ -69,13 +70,14 @@ def upload_part(token, remote_path, uploadid, partseq, chunk, retries=3):
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=180) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             if data.get("error_code") or data.get("errno", 0) != 0:
                 raise RuntimeError(f"分片 {partseq} 失败: {data}")
             return data
         except (urllib.error.URLError, TimeoutError) as e:
             last = e
+            print(f"    [warn] 分片 {partseq} 第 {attempt + 1}/{retries} 次失败: {str(e)[:80]}", flush=True)
             if attempt < retries - 1:
                 time.sleep(2 ** attempt)
     raise RuntimeError(f"分片 {partseq} 网络失败（重试 {retries} 次）: {last}")
@@ -86,6 +88,8 @@ def main():
     ap.add_argument("local_file")
     ap.add_argument("remote_path")
     ap.add_argument("--part-size", type=int, default=4, help="每片 MB，默认 4（百度标准）")
+    ap.add_argument("--timeout", type=int, default=30, help="单次 HTTP 超时秒数，默认 30")
+    ap.add_argument("--retries", type=int, default=2, help="失败重试次数，默认 2")
     args = ap.parse_args()
 
     token = os.environ.get("BAIDU_ACCESS_TOKEN", "")
@@ -120,7 +124,7 @@ def main():
         "isdir": 0,
         "autoinit": 1,
         "block_list": block_list,
-    })
+    }, retries=args.retries, timeout=args.timeout)
     uploadid = pre.get("uploadid")
     if not uploadid:
         raise RuntimeError(f"precreate 未返回 uploadid: {pre}")
@@ -128,10 +132,14 @@ def main():
     print(f"precreate OK: uploadid 已取得, 服务端需上传片序号 = {need}", flush=True)
 
     if isinstance(need, list):
-        for seq in need:
+        total = len(need)
+        for n, seq in enumerate(need, 1):
             idx = int(seq)
-            print(f"上传分片 {idx + 1}/{len(chunks)} ...", flush=True)
-            upload_part(token, args.remote_path, uploadid, idx, chunks[idx])
+            t0 = time.time()
+            print(f"上传分片 {n}/{total} (序号 {idx}, {len(chunks[idx])} bytes) ...", flush=True)
+            upload_part(token, args.remote_path, uploadid, idx, chunks[idx],
+                        retries=args.retries, timeout=args.timeout)
+            print(f"  分片 {idx} 完成，耗时 {time.time() - t0:.1f}s", flush=True)
 
     result = api_post_json(CREATE_URL, token, {
         "path": args.remote_path,
@@ -139,7 +147,7 @@ def main():
         "isdir": 0,
         "block_list": block_list,
         "uploadid": uploadid,
-    })
+    }, retries=args.retries, timeout=args.timeout)
     print(f"create OK: path={result.get('path')} size={result.get('size')} "
           f"耗时={int(time.time() - started)}s", flush=True)
     return 0
