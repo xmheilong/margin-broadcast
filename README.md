@@ -17,8 +17,11 @@ webhook 文字卡片兜底）。
 │ Cloudflare Worker         │  准时/备用触发器    │ GitHub Actions cron        │
 │ cron "45 8 * * *"         │ ─────────────────▶ │ cron "45 8 * * *"         │
 │ 今日已启动过则跳过         │   workflow_dispatch │ 直接启动同一工作流          │
-└──────────────────────────┘                    └─────────────┬─────────────┘
-                                                              ▼
+│ （margin.olymshop.xyz）   │                    │                           │
+└─────────────┬────────────┘                    └─────────────┬─────────────┘
+              │ 每次执行写留痕：                                ▼
+              │ ① KV（margin-trigger-log）
+              │ ② dispatch probe.yml 心跳
                                           ┌──────────────────────────────────┐
                                           │ ubuntu-latest Runner             │
                                           │  pip install -r requirements.txt │
@@ -36,7 +39,16 @@ webhook 文字卡片兜底）。
 
 两路触发都指向同一个工作流；`concurrency` 保证同时触发时只串行不并发，
 第二个跑起来时数据已入库，走 `no_new_data` 分支（不会重复推送完整播报）。
-Worker 侧还有「今日已启动过就跳过」的判断，正常日子两路不会都发车。
+Worker 侧还有「今日已启动过就跳过」的判断（查 `broadcast.yml` 最近一次 run，
+预检 `per_page=1`——免费层 CPU 10ms，解析大 JSON 会把后续留痕掐断），
+正常日子两路不会都发车。
+
+**Worker 执行留痕**（绕开本机连不上 `workers.dev` / `wrangler tail` 的墙）：
+每次 `scheduled` 无论成功/跳过/出错，都会 ① 写 KV `margin-trigger-log`
+（key 形如 `hb-dispatched-ok-2026-11-27-03-50`，状态编码在 key 名里）；
+② dispatch `probe.yml` 在 Actions 留一条心跳 run。
+验收时看 Actions 里 `broadcast.yml` run 与 `probe.yml` 心跳是否成对即可，
+绝不出现「两分钟无任何 run」的黑洞。
 
 ### 为什么不是「全部跑在 Cloudflare Workers 上」
 
@@ -62,11 +74,14 @@ Workers 免费版单次调用 **CPU 上限 10ms**，Python 运行时（Pyodide/W
 │   ├── astock.py            # astock shim（东财/腾讯数据层）
 │   └── _astock_impl.py      # astock 真身（自包含，无外部路径依赖）
 ├── requirements.txt         # 依赖（akshare 固定 1.18.97）
-├── 两融历史数据.csv          # 累积数据：全市场两融（勿手删）
-├── exchange_mv_history.csv  # 累积数据：交易所成交额/总市值 1116 个交易日（勿手删）
+├── 两融历史数据.csv          # 累积数据：全市场两融（勿手删；行数以文件为准）
+├── exchange_mv_history.csv  # 累积数据：交易所成交额/总市值 1100+ 交易日（勿手删；行数以文件为准）
 ├── board_turnover_cache.json# 板块成交额滚动缓存（7 天）
-├── .github/workflows/broadcast.yml   # GitHub Actions 定时工作流
-└── cloudflare-worker/       # Cloudflare Worker 触发器（已部署 margin-broadcast-trigger）
+├── .github/workflows/
+│   ├── broadcast.yml        # GitHub Actions 定时工作流（真正的播报）
+│   └── probe.yml            # Worker 心跳探针（每次 scheduled 留痕，不推飞书）
+└── cloudflare-worker/       # Cloudflare Worker 触发器（已部署 margin-broadcast-trigger，
+                             #   自定义域 margin.olymshop.xyz，详见其 README）
 ```
 
 ## 备用触发器（本机，可选）
@@ -109,6 +124,10 @@ python nightly.py --dry      # dispatch 时带 dry-run（不推飞书）
 | `FEISHU_CHAT_ID` | 飞书群 chat_id（`oc_` 开头） | 是 |
 | `FEISHU_WEBHOOK_URL` | 群自定义机器人 webhook 地址（兜底通道；不配则只用应用通道） | 否 |
 
+> Worker 侧另有 Cloudflare secrets：`GH_PAT`（GitHub fine-grained token，Actions RW，
+> 用于查 run + dispatch）与 `TRIGGER_TOKEN`（手动验收口令），
+> 配置见 `cloudflare-worker/README.md`；与上表 GitHub secrets 互不相干。
+
 ## 本地运行
 
 ```bash
@@ -121,11 +140,15 @@ python margin_daily.py --force     # 强制完整播报
 python margin_daily.py --backfill  # 独立回填交易所历史（慢任务，单独跑）
 ```
 
-## Cloudflare Worker 部署
+## Cloudflare Worker 部署（已完成，2026-11-27）
 
-详见 [`cloudflare-worker/README.md`](cloudflare-worker/README.md)。
-要点：`wrangler secret put GH_PAT`（GitHub token）→ `wrangler deploy`。
-Worker 部署前，GitHub 自己的 cron 已能独立完成每日播报；Worker 是准时性备份。
+- 线上：`https://margin.olymshop.xyz`（`/healthz`、`/trigger?token=<TRIGGER_TOKEN>&dry=1`）
+- 自定义域用 `wrangler.jsonc` 的 `custom_domain: true` 绑定——**绕开 `dns_records:write` 权限**，
+  `wrangler deploy` 自动建 proxied DNS 记录
+- 凭据：wrangler OAuth 登录态；Worker secrets `GH_PAT` + `TRIGGER_TOKEN`
+- 日常验收一条命令：`curl https://margin.olymshop.xyz/healthz`
+- 详细部署与 5 个关键坑见 [`cloudflare-worker/README.md`](cloudflare-worker/README.md)。
+  Worker 上线前 GitHub 自己的 cron 已能独立完成每日播报；Worker 是准时性备份 + 留痕探针。
 
 ## 数据与产物说明
 
@@ -140,8 +163,11 @@ Worker 部署前，GitHub 自己的 cron 已能独立完成每日播报；Worker
 
 ## 常见问题
 
-- **想立刻手动跑一次**：GitHub → Actions → 两融每日播报 → Run workflow
-  （可勾 `force` / `dry`）。
+- **想立刻手动跑一次**：三选一——
+  ① GitHub → Actions → 两融每日播报 → Run workflow（可勾 `force` / `dry`）；
+  ② Worker 域名（不依赖 workers.dev，本机可达）：
+  `curl "https://margin.olymshop.xyz/trigger?token=<TRIGGER_TOKEN>&dry=1[&force=1]"`；
+  ③ `python nightly.py --ignore-today --dry`（本机强制 dispatch + dry，见备用触发器一节）。
 - **某天没收到消息**：看 Actions 运行日志末尾的 `status` / `feishu_ok`；
   产物在 artifact 里。常见原因是飞书凭据过期或数据源临时不可用。
 - **akshare 接口挂**：先试 `pip install akshare==<新版>` 本地 `--dry-run` 验证，
