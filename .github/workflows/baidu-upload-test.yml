@@ -1,0 +1,44 @@
+name: 百度网盘上传测试（README.md）
+
+# 手动触发，仅用于验证 PCS 上传链路；不改动现有播报流程。
+on:
+  workflow_dispatch:
+    inputs:
+      app_dir:
+        description: '网盘应用目录名（/apps/ 下的子目录，通常等于创建应用时填的应用名）'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  upload-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 上传 README.md 到百度网盘
+        env:
+          BAIDU_ACCESS_TOKEN: ${{ secrets.BAIDU_ACCESS_TOKEN }}
+          APP_DIR: ${{ inputs.app_dir }}
+        run: |
+          set -euo pipefail
+          REMOTE_PATH="/apps/${APP_DIR}/test/README.md"
+          ENCODED_PATH=$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe="/"))' "$REMOTE_PATH")
+          echo "上传目标: /apps/${APP_DIR}/test/README.md"
+
+          RESP=$(curl -sS --fail-with-body \
+            -F "file=@README.md" \
+            "https://pcs.baidu.com/rest/2.0/pcs/file?method=upload&access_token=${BAIDU_ACCESS_TOKEN}&path=${ENCODED_PATH}&ondup=newcopy")
+
+          echo "$RESP" | python3 -c '
+          import json, sys
+          d = json.load(sys.stdin)
+          if "error" in d:
+              print("::error::上传失败:", d.get("error"), d.get("error_description", ""))
+              sys.exit(1)
+          print("上传成功: path =", d.get("path"), "| size =", d.get("size"))
+          '
