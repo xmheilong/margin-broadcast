@@ -1,6 +1,8 @@
-name: 百度网盘上传测试（README.md）
+name: 百度网盘上传测试
 
 # 手动触发，仅用于验证 PCS 上传链路；不改动现有播报流程。
+# size_test=false → 上传 README.md（小文件，验证链路）
+# size_test=true  → dd 生成指定大小随机文件再上传（验证大文件）
 on:
   workflow_dispatch:
     inputs:
@@ -8,6 +10,14 @@ on:
         description: '网盘应用目录名（/apps/ 下的子目录，通常等于创建应用时填的应用名）'
         required: true
         type: string
+      size_test:
+        description: '大文件测试（用 dd 生成随机文件；关掉则上传 README.md）'
+        type: boolean
+        default: false
+      size_mb:
+        description: '大文件测试的 MB 数（仅 size_test 开启时生效）'
+        type: string
+        default: '238'
 
 permissions:
   contents: read
@@ -15,25 +25,47 @@ permissions:
 jobs:
   upload-test:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
 
-      - name: 上传 README.md 到百度网盘
+      - name: 准备上传文件
+        id: prep
+        env:
+          SIZE_TEST: ${{ inputs.size_test }}
+          SIZE_MB: ${{ inputs.size_mb }}
+        run: |
+          set -euo pipefail
+          if [ "$SIZE_TEST" = "true" ]; then
+            if ! [[ "$SIZE_MB" =~ ^[0-9]+$ ]] || [ "$SIZE_MB" -lt 1 ]; then
+              echo "::error::size_mb 必须是正整数"; exit 1
+            fi
+            echo "生成 ${SIZE_MB} MB 随机测试文件..."
+            time dd if=/dev/urandom of="test_${SIZE_MB}mb.bin" bs=1M count="$SIZE_MB" status=progress
+            echo "local_file=test_${SIZE_MB}mb.bin" >> "$GITHUB_OUTPUT"
+          else
+            echo "local_file=README.md" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 上传到百度网盘
         env:
           BAIDU_ACCESS_TOKEN: ${{ secrets.BAIDU_ACCESS_TOKEN }}
           APP_DIR: ${{ inputs.app_dir }}
+          LOCAL_FILE: ${{ steps.prep.outputs.local_file }}
         run: |
           set -euo pipefail
-          REMOTE_PATH="/apps/${APP_DIR}/test/README.md"
-          ENCODED_PATH=$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe="/"))' "$REMOTE_PATH")
-          echo "上传目标: /apps/${APP_DIR}/test/README.md"
+          FILE_SIZE=$(stat -c%s "$LOCAL_FILE")
+          echo "上传文件: $LOCAL_FILE ($FILE_SIZE bytes) → /apps/${APP_DIR}/test/$LOCAL_FILE"
 
+          ENCODED_PATH=$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe="/"))' "/apps/${APP_DIR}/test/${LOCAL_FILE}")
+
+          START=$(date +%s)
           HTTP_CODE=$(curl -sS -o resp.json -w "%{http_code}" \
-            -F "file=@README.md" \
+            -F "file=@${LOCAL_FILE}" \
             "https://pcs.baidu.com/rest/2.0/pcs/file?method=upload&access_token=${BAIDU_ACCESS_TOKEN}&path=${ENCODED_PATH}&ondup=newcopy")
-          echo "HTTP 状态码: $HTTP_CODE"
+          ELAPSED=$(($(date +%s) - START))
+          echo "HTTP 状态码: $HTTP_CODE | 耗时: ${ELAPSED}s"
           cat resp.json; echo
 
           python3 -c '
