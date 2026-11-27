@@ -39,8 +39,8 @@ jobs:
           python3 -c '
           import json, sys
           d = json.load(open("resp.json", encoding="utf-8"))
-          if "error" in d:
-              print("::error::上传失败:", d.get("error"), d.get("error_description", ""))
+          if "error_code" in d or "error" in d:
+              print("::error::上传失败:", d.get("error_code") or d.get("error"), d.get("error_msg") or d.get("error_description", ""))
               sys.exit(1)
           print("上传成功: path =", d.get("path"), "| size =", d.get("size"))
           '
