@@ -1,8 +1,8 @@
 name: 百度网盘上传测试
 
 # 手动触发，仅用于验证 PCS 上传链路；不改动现有播报流程。
-# size_test=false → 上传 README.md（小文件，验证链路）
-# size_test=true  → dd 生成指定大小随机文件再上传（验证大文件）
+# method=direct → 单次 multipart 上传（小文件已验证可用，大文件会 500）
+# method=chunked → 分片上传 precreate+superfile2+create（大文件用这个）
 on:
   workflow_dispatch:
     inputs:
@@ -18,6 +18,13 @@ on:
         description: '大文件测试的 MB 数（仅 size_test 开启时生效）'
         type: string
         default: '238'
+      method:
+        description: '上传方式（大文件必须 chunked）'
+        type: choice
+        options:
+          - chunked
+          - direct
+        default: chunked
 
 permissions:
   contents: read
@@ -48,7 +55,20 @@ jobs:
             echo "local_file=README.md" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: 上传到百度网盘
+      - name: 分片上传（precreate → 逐片 → create）
+        if: ${{ inputs.method == 'chunked' }}
+        env:
+          BAIDU_ACCESS_TOKEN: ${{ secrets.BAIDU_ACCESS_TOKEN }}
+          APP_DIR: ${{ inputs.app_dir }}
+          LOCAL_FILE: ${{ steps.prep.outputs.local_file }}
+        run: |
+          set -euo pipefail
+          REMOTE_PATH="/apps/${APP_DIR}/test/${LOCAL_FILE}"
+          echo "分片上传: $LOCAL_FILE → $REMOTE_PATH"
+          time python3 baidu_upload.py "$LOCAL_FILE" "$REMOTE_PATH" --part-size 4
+
+      - name: 单次上传（对照，大文件会 500）
+        if: ${{ inputs.method == 'direct' }}
         env:
           BAIDU_ACCESS_TOKEN: ${{ secrets.BAIDU_ACCESS_TOKEN }}
           APP_DIR: ${{ inputs.app_dir }}
@@ -57,7 +77,6 @@ jobs:
           set -euo pipefail
           FILE_SIZE=$(stat -c%s "$LOCAL_FILE")
           echo "上传文件: $LOCAL_FILE ($FILE_SIZE bytes) → /apps/${APP_DIR}/test/$LOCAL_FILE"
-
           ENCODED_PATH=$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe="/"))' "/apps/${APP_DIR}/test/${LOCAL_FILE}")
 
           START=$(date +%s)
@@ -70,7 +89,10 @@ jobs:
 
           python3 -c '
           import json, sys
-          d = json.load(open("resp.json", encoding="utf-8"))
+          raw = open("resp.json", encoding="utf-8", errors="replace").read().strip()
+          if not raw:
+              print("::error::响应为空"); sys.exit(1)
+          d = json.loads(raw)
           if "error_code" in d or "error" in d:
               print("::error::上传失败:", d.get("error_code") or d.get("error"), d.get("error_msg") or d.get("error_description", ""))
               sys.exit(1)
