@@ -16,67 +16,39 @@ matplotlib/openpyxl 等 C 扩展包 —— 完整流水线（取数 + 绘图 + �
 - 即使两边同时触发（GH cron + Worker），concurrency 组让第二个排队，
   跑起来时数据已入库，走 `no_new_data` 分支 —— **永远不会双推飞书**
 
-## 当前线上状态（2026-11-27 部署）
+## 当前线上状态（2026-11-27 部署 + 自定义域）
 
-- Worker：`margin-broadcast-trigger`，线上 `https://margin-broadcast-trigger.forestcity.workers.dev`
-- cron：`45 8 * * *`（UTC = 北京时间 16:45），由 `wrangler.jsonc` 随部署自动生效
-- Secrets：`GH_PAT`（classic token，repo + workflow scope）、`TRIGGER_TOKEN`（手动验收用）
-- 版本 ID：`dbe53670-61b2-4e2f-b62b-d63652cef653`
-- 凭据用的是 wrangler OAuth 登录态（`workers:write` 等 scope）；环境变量里的 `CLOUDFLARE_API_TOKEN` 只有读权限，不能用于部署
-- 注意：`observability` 在新版 wrangler（4.x）必须是对象 `{ "enabled": true }`，不能写 `true`
+- Worker：`margin-broadcast-trigger`
+- **自定义域（本机可直连验收）**：`https://margin.olymshop.xyz`
+  - `GET /healthz` → `{"ok":true,...}`（2026-11-27 实测 http=200）
+  - `GET /trigger?token=<TRIGGER_TOKEN>&dry=1[&force=1]` → `{"gh":{"status":204,"ok":true}}`（实测通过，dry 不推飞书）
+  - 绑定方式：`wrangler.jsonc` 的 `routes: [{pattern:"margin.olymshop.xyz", zone_name:"olymshop.xyz", custom_domain:true}]`，`wrangler deploy` 自动建 proxied DNS 记录 —— **无需 `dns_records:write` 权限**（wrangler 走 Workers API；直接调 DNS/`workers/domains` REST 写接口会 403/405）
+- cron：`45 8 * * *`（UTC = 北京时间 16:45），随 `wrangler deploy` 自动生效
+- Secrets：`GH_PAT`（fine-grained token，Contents RW + Actions RW）、`TRIGGER_TOKEN`
+- 观测面：每次 `scheduled` 执行会 ① 写 KV（`margin-trigger-log`，key 形如 `hb-dispatched-ok-2026-11-27-03-50`）② dispatch `probe.yml` 心跳留痕
+- 凭据用 wrangler OAuth 登录态；`CLOUDFLARE_API_TOKEN` 环境变量那个只有读权限，不能部署
 
-## 部署步骤
+## 关键坑（务必保留）
 
-需要 Node.js ≥ 22（本机 `~/.nvm/versions/node/v24.22.3/bin`）。全程约 2 分钟。
-
-### 方式 A：wrangler CLI（推荐）
-
-```bash
-cd cloudflare-worker
-
-# 1. 登录 Cloudflare（会打开浏览器授权；wrangler 用 npx 免安装）
-npx wrangler@latest login
-
-# 2. 配置必填 secret：GitHub token
-#    fine-grained token：仅本仓库 + Actions: Read and write
-#    （创建地址：github.com/settings/personal-access-tokens/new）
-npx wrangler@latest secret put GH_PAT
-
-# 3. 发布（cron 触发器随 wrangler.jsonc 自动生效）
-npx wrangler@latest deploy
-```
-
-### 方式 B：Cloudflare dashboard（不装 CLI）
-
-1. 登录 Cloudflare → Workers & Pages → Create → Worker → 起名
-   `margin-broadcast-trigger` → Deploy 一个占位脚本。
-2. 编辑代码：把 `src/index.js` 全文粘贴进去（HTTP handlers + `scheduled`）。
-3. Settings → Variables 添加 **Variables**（非机密）：
-   `GH_OWNER` / `GH_REPO` / `GH_WORKFLOW` / `GH_REF`。
-4. Settings → Variables → **Secrets** 添加 `GH_PAT`（GitHub token）。
-5. Settings → Trigger Events → Add Cron Trigger：
-   选 `Custom`，填 `45 8 * * *`（UTC，即北京时间 16:45）。
-
-## 可选配置
-
-| 名称 | 类型 | 说明 |
-|---|---|---|
-| `TRIGGER_TOKEN` | Secret | 配置后可用 `GET /trigger?token=xxx` 手动触发一次（验收/补跑） |
+1. **`observability` 必须是对象**：wrangler 4.x 不接受 `"observability": true`，要写 `{ "enabled": true }`。
+2. **scheduled 的 10ms CPU 很紧**：预检 `listRecentRuns` 用 `per_page=10` 会解析 ~60KB JSON 耗尽 CPU，导致 dispatch 之后的 KV/心跳留痕被掐断（表现为"有 broadcast run 但没 heartbeat"）——**必须 `per_page=1`**（runs 按时间倒序，取最近一条即可判断今日是否已跑过）。
+3. **改 crons 后一定要 `wrangler deploy`**：只改 `wrangler.jsonc` 不部署，线上 schedule 不变（调试时踩过：以为没触发，其实根本没生效）。
+4. **CF cron 是"分钟级"但会抖动**：精确到分的 cron 测试要给足提前量（≥3 分钟部署完成），否则像"没触发"。
+5. **本机连不上 `workers.dev` 与 `wrangler tail`**（域名污染 + WebSocket 被代理证书拦截）：用自定义域 + KV/probe 心跳两个观测面替代，不要依赖 tail。
 
 ## 验证（部署后立刻可做，不用等明天）
 
 ```bash
 # 1. 健康检查
-curl https://<worker 域名>/healthz
+curl https://margin.olymshop.xyz/healthz
 # → {"ok":true,"service":"margin-broadcast-trigger",...}
 
-# 2. 空跑验收：走完整链路（Worker → GitHub API → Runner 全流程），
-#    但不推飞书、不改播报节奏。GitHub Actions 页面随之出现一次 dry-run 运行
-curl "https://<worker 域名>/trigger?token=<TRIGGER_TOKEN>&dry=1"
+# 2. 空跑验收：走完整链路（Worker → GitHub API → Runner 全流程），不推飞书
+curl "https://margin.olymshop.xyz/trigger?token=<TRIGGER_TOKEN>&dry=1"
 # → {"at":"...","skipped":false,"gh":{"status":204,"ok":true},...}
+# GitHub Actions 随即出现一条 broadcast run（dry）+ 一条 probe 心跳
 
-# 3. （可选）补跑一次真实播报（会推飞书）：
-curl "https://<worker 域名>/trigger?token=<TRIGGER_TOKEN>"
+# 3. 查 KV 留痕（keys 接口可读，value 接口不可靠——状态编码在 key 名里）
+curl -H "Authorization: Bearer <CF_OAUTH_OR_API_TOKEN>" \
+  "https://api.cloudflare.com/client/v4/accounts/<ACCT>/storage/kv/namespaces/b377949ec13e4547a36ab4e74f85d643/keys"
 ```
-
-明天 16:45（北京时间）起，GH cron 与 Worker 双保险自动播报。

@@ -7,6 +7,9 @@
   "kv_namespaces": [
     { "binding": "LOG", "id": "b377949ec13e4547a36ab4e74f85d643" }
   ],
+  "routes": [
+    { "pattern": "margin.olymshop.xyz", "zone_name": "olymshop.xyz", "custom_domain": true }
+  ],
   "triggers": {
     "crons": ["45 8 * * *"]
   },
