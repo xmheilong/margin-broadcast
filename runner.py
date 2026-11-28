@@ -104,25 +104,29 @@ def task_margin_daily(ctx):
     }
 
 
-# ---------------- 任务：Chrome 最新安装包 → 百度网盘 ----------------
-@register("chrome_upload")
-def task_chrome_upload(ctx):
-    """每周日：下载 Chrome 最新 MSI → 上传百度网盘 /apps/文件上传/chrome。
+# ---------------- 任务：百度离线下载队列（每周日，清单驱动） ----------------
+@register("download_queue")
+def task_download_queue(ctx):
+    """每周日：跑 download_queue.JOBS 里所有下载作业（当前含 chrome 三平台）。
 
-    队列依赖由 queues.StageQueues 保证：下载全成功才上传。
+    新增下载任务只改 JOBS 清单，不改本函数。调度门禁在 download_queue.run 内部。
     """
-    # 调度：仅周日执行；--force 或 --only chrome_upload 可强制（测试/补跑用）
     if not ctx.get("force") and not ctx.get("only") and datetime.datetime.now().weekday() != 6:
         return {"ok": True, "status": "skipped",
-                "message": "非周日，跳过 chrome_upload（用 --force 或 --only 强制）"}
-
+                "message": "非周日，跳过 download_queue（用 --force 或 --only 强制）"}
     try:
-        import chrome_upload
+        import download_queue
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "status": "error",
-                "message": f"chrome_upload 导入失败: {exc!r}"}
+                "message": f"download_queue 导入失败: {exc!r}"}
+    return download_queue.run(ctx)
 
-    return chrome_upload.run(ctx)
+
+# 兼容别名：旧的 --only chrome_upload / 外部 dispatch 仍可用
+@register("chrome_upload")
+def task_chrome_upload(ctx):
+    """[别名] 转调 download_queue，保持旧调用方式兼容。"""
+    return task_download_queue(ctx)
 
 
 # ---------------- 任务池调度 ----------------
