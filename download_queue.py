@@ -66,7 +66,8 @@ def run(ctx):
     dry = ctx.get("dry_run", False)
     force = ctx.get("force", False)
 
-    if not force and not dry and not is_sunday():
+    # --only（单独指定本任务）视为强制，与 runner 层门禁保持一致
+    if not force and not dry and not ctx.get("only") and not is_sunday():
         return {"ok": True, "status": "skipped",
                 "message": "非周日，跳过下载队列（--force 或 --only 可强制）",
                 "stages": {"download": []}}
