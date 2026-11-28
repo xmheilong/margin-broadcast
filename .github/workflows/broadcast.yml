@@ -60,6 +60,9 @@ jobs:
           FEISHU_CHAT_ID: ${{ secrets.FEISHU_CHAT_ID }}
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
           BAIDU_ACCESS_TOKEN: ${{ secrets.BAIDU_ACCESS_TOKEN }}
+          BAIDU_BDUSS: ${{ secrets.BAIDU_BDUSS }}
+          BAIDU_STOKEN: ${{ secrets.BAIDU_STOKEN }}
+          BAIDU_CVSRF: ${{ secrets.BAIDU_CVSRF }}
           # 干净检出环境下图表产物必然缺失，关闭"产物缺失自愈"，
           # 否则周末/节假日会强制重播上一交易日数据（改为走 no_new_data 提示）
           MARGIN_DISABLE_HEAL: "1"
