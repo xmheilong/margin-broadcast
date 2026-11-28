@@ -147,7 +147,8 @@ def xpan_list(dir_path):
     })
     if data.get("errno", 0) != 0:
         raise RuntimeError("xpan list errno={}".format(data.get("errno")))
-    return [f.get("name") for f in (data.get("list") or [])]
+    # 网页端 BDUSS 鉴权返回 server_filename；OAuth token 返回 name。两者都兼容
+    return [f.get("name") or f.get("server_filename") for f in (data.get("list") or [])]
 
 
 def netdisk_has_state(etags):
