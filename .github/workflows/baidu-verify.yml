@@ -1,5 +1,7 @@
 name: 验证百度网盘文件 MD5
 
+# 从网盘把文件下载到 Runner，算标准 MD5 与本地下载文件对比。
+# 百度 list 接口返回的 md5 字段是混淆值（含 i/j 等非 hex 字符），不能直接用。
 on:
   workflow_dispatch:
     inputs:
@@ -9,7 +11,7 @@ on:
         type: string
         default: '/apps/文件上传/test/test_238mb.bin'
       expected_md5:
-        description: '期望的整体 MD5（本地下载文件算出的）'
+        description: '期望的标准 MD5（本地下载文件算出的）'
         required: true
         type: string
         default: '94f34d8e00cfee0fd699f627df956c84'
@@ -20,9 +22,9 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
-      - name: 查询网盘文件 MD5 并对比
+      - name: 从网盘下载文件并核对标准 MD5
         env:
           BAIDU_ACCESS_TOKEN: ${{ secrets.BAIDU_ACCESS_TOKEN }}
           REMOTE_PATH: ${{ inputs.remote_path }}
@@ -38,28 +40,56 @@ jobs:
           parent = remote.rsplit("/", 1)[0]
           name = remote.rsplit("/", 1)[1]
 
-          url = ("https://pan.baidu.com/rest/2.0/xpan/file?method=list"
-                 f"&access_token={urllib.parse.quote(token)}"
-                 f"&dir={urllib.parse.quote(parent)}")
-          req = urllib.request.Request(url, headers={"User-Agent": "verify"})
-          with urllib.request.urlopen(req, timeout=30) as resp:
-              data = json.loads(resp.read().decode("utf-8"))
+          def get(url):
+              req = urllib.request.Request(url, headers={"User-Agent": "verify", "Referer": "https://pan.baidu.com/"})
+              with urllib.request.urlopen(req, timeout=60) as resp:
+                  return resp
 
+          # 1) 列目录拿 fs_id
+          list_url = ("https://pan.baidu.com/rest/2.0/xpan/file?method=list"
+                      f"&access_token={urllib.parse.quote(token)}"
+                      f"&dir={urllib.parse.quote(parent)}")
+          data = json.loads(get(list_url).read().decode("utf-8"))
           if data.get("errno", 0) != 0:
               print(f"::error::列目录失败 errno={data.get('errno')}"); sys.exit(1)
-
           hit = next((f for f in data.get("list", [])
                       if f.get("server_filename") == name or f.get("filename") == name), None)
           if not hit:
               print("::error::网盘上未找到文件:", remote); sys.exit(1)
-
-          actual = (hit.get("md5") or "").lower()
+          fs_id = hit["fs_id"]
           size = hit.get("size")
-          print(f"网盘文件: {remote}")
-          print(f"  size = {size}")
-          print(f"  md5  = {actual}")
+          print(f"找到文件: {remote} | fs_id={fs_id} | size={size}")
+
+          # 2) 拿下载链接
+          meta_url = ("https://pan.baidu.com/rest/2.0/xpan/multimedia?method=filemetas"
+                      f"&access_token={urllib.parse.quote(token)}"
+                      f"&fsids=%5B{fs_id}%5D&dlink=1")
+          meta = json.loads(get(meta_url).read().decode("utf-8"))
+          if meta.get("errno", 0) != 0:
+              print(f"::error::获取下载链接失败 errno={meta.get('errno')}"); sys.exit(1)
+          dlink = meta["list"][0].get("dlink")
+          if not dlink:
+              print("::error::未返回 dlink:", meta); sys.exit(1)
+
+          # 3) 下载并算标准 MD5（dlink 需带 access_token）
+          sep = "&" if "?" in dlink else "?"
+          dl = f"{dlink}{sep}access_token={urllib.parse.quote(token)}"
+          import hashlib
+          h = hashlib.md5()
+          total = 0
+          with get(dl) as resp:
+              while True:
+                  chunk = resp.read(1024 * 1024)
+                  if not chunk:
+                      break
+                  h.update(chunk)
+                  total += len(chunk)
+          actual = h.hexdigest()
+          print(f"网盘下载: {total} bytes | 标准 md5 = {actual}")
           print(f"期望 md5 = {expected}")
+          if total != size:
+              print(f"::error::大小不一致: 下载 {total} != 网盘 {size}"); sys.exit(1)
           if actual != expected:
               print("::error::MD5 不一致，文件可能损坏"); sys.exit(1)
-          print("✅ MD5 一致，文件完整")
+          print("✅ 网盘文件与本地下载文件 MD5 一致，文件完整")
           PY
