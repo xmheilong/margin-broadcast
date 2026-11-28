@@ -162,6 +162,43 @@ def netdisk_has_state(etags):
     return False, "标记 {} 不在网盘（需离线拉取）".format(name)
 
 
+def xpan_delete(paths):
+    """删除网盘文件（filemanager opera=delete，同步）。paths 是完整路径列表。"""
+    if not paths:
+        return
+    csrf = os.environ.get("BAIDU_CVSRF", "")
+    params = {"method": "filemanager", "bdstoken": csrf, "opera": "delete"}
+    form = {"async": "0", "filelist": json.dumps(paths, ensure_ascii=False)}
+    data = baidu_post_form(XPAN_FILE_URL, params, form)
+    if data.get("errno", 0) != 0:
+        raise RuntimeError("删除旧文件失败 errno={}: {}".format(data.get("errno"), data))
+
+
+def clear_old_installers(remote_dir, filename):
+    """下单前清空目标目录的旧安装包（含百度自动加的 (1)/(2) 副本）。
+
+    百度 cloud_dl 落盘时若同名文件已存在会自动加 (1) 后缀，造成版本更新后
+    目录里堆积多个副本。下单前先删掉，落盘时目录为空，就不会产生 (1)。
+    只删与 filename 主名匹配的文件，不碰其他内容。
+    """
+    stem = os.path.splitext(filename)[0]  # 如 google-chrome-stable_current_amd64
+    try:
+        names = xpan_list(remote_dir)
+    except Exception as e:
+        print("[chrome:clean] list {} 失败，跳过清理: {!r}".format(remote_dir, e), file=sys.stderr)
+        return
+    stale = [n for n in names if n and n.startswith(stem)]
+    if not stale:
+        return
+    paths = ["{}/{}".format(remote_dir.rstrip("/"), n) for n in stale]
+    try:
+        xpan_delete(paths)
+        print("[chrome:clean] 已清理 {} 个旧文件: {}".format(len(paths), stale), file=sys.stderr)
+    except Exception as e:
+        # 清理失败不阻断下单：最坏情况是又多一个 (1)，下次可再清
+        print("[chrome:clean] 清理失败（继续下单）: {!r}".format(e), file=sys.stderr)
+
+
 def cloud_dl_add(source_url, save_dir):
     """提交离线下载任务。返回 task_id；百度秒传时 rapid_download=1。"""
     csrf = os.environ.get("BAIDU_CVSRF", "")
@@ -277,9 +314,11 @@ def run(ctx):
                     "stages": {"download": [], "upload": []}}
 
     # 3) 提交三个离线下载任务（百度服务器直接拉 Google URL）
+    #    先清目标目录的旧安装包，避免百度自动加 (1)/(2) 造成副本堆积
     task_ids = []
     submitted = []
     for p in PLATFORMS:
+        clear_old_installers(p["remote_dir"], p["filename"])
         try:
             tid = cloud_dl_add(p["url"], p["remote_dir"])
             task_ids.append(tid)
