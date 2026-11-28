@@ -36,7 +36,9 @@ webhook 文字卡片兜底）。
                      │    │    ├─ 腾讯（A股成交额）              │
                      │    │    ├─ matplotlib 图表               │
                      │    │    └─ 飞书图文推送                   │
-                     │    └─ …后续任务按注册顺序串行执行         │
+                     │    └─ task_chrome_upload（每周日）        │
+                     │         └─ 百度 cloud_dl 离线拉取        │
+                     │            （不经 Runner 下载/上传）      │
                      └───────────────┬──────────────────────────┘
                                      ▼
                     累积数据自动 commit 回本仓库（版本化历史）
@@ -77,9 +79,9 @@ Workers 免费版单次调用 **CPU 上限 10ms**，Python 运行时（Pyodide/W
 
 ```
 ├── runner.py                # 任务池入口：TASKS 注册表 + 串行执行（Actions 由此启动）
-├── queues.py                # 任务池内双队列：download → upload（阶段依赖）
+├── queues.py                # 通用双队列工具（download → upload 阶段依赖；chrome 已改离线下载，不再使用）
 ├── margin_daily.py          # 任务实现：取数 + 图表 + 产物 + 飞书推送（被 runner 调用）
-├── chrome_upload.py         # 任务实现：Chrome 稳定版三平台安装包 → 百度网盘（每周日）
+├── chrome_upload.py         # 任务实现：Chrome 三平台 → 百度网盘（百度离线下载，零中转）
 ├── feishu_app.py            # 飞书自建应用通道（图文消息）
 ├── nightly.py               # 本机备用触发器（Windows 计划任务 22:30 调用）
 ├── deploy_local_task.ps1    # 注册上面那个计划任务的脚本（需手动执行一次）
@@ -101,7 +103,7 @@ Workers 免费版单次调用 **CPU 上限 10ms**，Python 运行时（Pyodide/W
 
 ## 任务池：新增任务
 
-流程总览、任务清单、双队列（下载→上传阶段依赖）、添加/卸载步骤见 [`docs/FLOW.md`](docs/FLOW.md)（Mermaid 图）。
+流程总览、任务清单、chrome 离线下载链路、添加/卸载步骤见 [`docs/FLOW.md`](docs/FLOW.md)（Mermaid 图）。
 
 所有定时任务由 `runner.py` 的 `TASKS` 注册表串行执行。新增一个任务只需两步：
 
@@ -117,7 +119,7 @@ def task_my_task(ctx):
 
 - 返回值 dict 会被收集进汇总 JSON 的 `tasks` 数组；抛异常会被捕获，**不阻断后续任务**。
 - 本地验证：`python runner.py --list`（零依赖）、`python runner.py --only my_task --dry-run`。
-- Worker 与 `broadcast.yml` 无需改动：它们只认 `force` / `dry` 两个通用开关。
+- Worker 与 `broadcast.yml` 无需改动：它们只认 `force` / `dry` / `only`（`only` 用于单独跑某任务，浏览器端手动测试用）。
 - 注意：需推送飞书的任务请复用 `feishu_app` / `baidu_upload` 等既有通道；
   `margin_daily` 的输出 JSON 契约（`status` / `feishu_ok`）会被汇总透传，
   供 `broadcast.yml` 校验步骤判读。
@@ -161,13 +163,20 @@ python nightly.py --dry      # dispatch 时带 dry-run（不推飞书）
 | `FEISHU_APP_SECRET` | 飞书自建应用 App Secret | 是 |
 | `FEISHU_CHAT_ID` | 飞书群 chat_id（`oc_` 开头） | 是 |
 | `FEISHU_WEBHOOK_URL` | 群自定义机器人 webhook 地址（兜底通道；不配则只用应用通道） | 否 |
-| `BAIDU_ACCESS_TOKEN` | 百度网盘 PCS 上传（`chrome_upload` 任务 + `baidu-upload-test.yml` 用） | 否（chrome 任务必填） |
+| `BAIDU_BDUSS` | 百度网页登录 cookie（`chrome_upload` 离线下载鉴权，必需） | 否（chrome 任务必填） |
+| `BAIDU_STOKEN` | 百度 `STOKEN` cookie（离线下载鉴权，必需） | 否（chrome 任务必填） |
+| `BAIDU_CVSRF` | 百度 `csrfToken`（即 `bdstoken`，离线下单必需） | 否（chrome 任务必填） |
+| `BAIDU_ACCESS_TOKEN` | 百度 OAuth token（仅写 state 标记文件 + `baidu-upload-test.yml` 用） | 否 |
 
-> chrome 任务下载**稳定版三平台**（win64 MSI / mac Universal dmg / linux64 deb），
-> 按平台分目录存到 `/apps/文件上传/chrome/{win64,mac,linux64}/`；
-> 三平台全下载成功才上传。可选环境变量：`CHROME_WIN_URL` / `CHROME_MAC_URL` /
-> `CHROME_LINUX_URL`（各自覆盖下载源）、`CHROME_REMOTE_BASE`（默认 `/apps/文件上传/chrome`）、
-> `CHROME_TMP_DIR`（默认系统临时目录）。详见 [`docs/FLOW.md`](docs/FLOW.md)。
+> **chrome 任务改为百度离线下载**（2026-11-28）：不再由 GitHub Runner 下载 625MB
+> 再分片上传（慢且常超时），而是 `HEAD` 取三平台 ETag → 网盘查 state 标记 →
+> 未命中则调百度 `cloud_dl`，让百度服务器直接从 Google 官方 URL 拉取（常秒传命中），
+> **全程不经 Runner 中转**。稳定版三平台按平台存到 `/apps/文件上传/chrome/{win64,mac,linux64}/`。
+> 标记文件名编码三个 ETag（`state_w…_m…_l….json`），只在三平台全部成功后才写，
+> 下次预检命中即跳过。可选环境变量：`CHROME_WIN_URL` / `CHROME_MAC_URL` /
+> `CHROME_LINUX_URL`（覆盖下载源）、`CHROME_REMOTE_BASE`（默认 `/apps/文件上传/chrome`）。
+> BDUSS/STOKEN 从浏览器登录 pan.baidu.com 后 F12 取，是长期登录凭据，请妥善保管。
+> 详见 [`docs/FLOW.md`](docs/FLOW.md)。
 
 > Worker 侧另有 Cloudflare secrets：`GH_PAT`（GitHub fine-grained token，Actions RW，
 > 用于查 run + dispatch）与 `TRIGGER_TOKEN`（手动验收口令），
@@ -182,6 +191,8 @@ cp .env.example .env   # 填入四个飞书变量后 source/export
 python runner.py --list            # 列出任务池里的任务（零依赖）
 python runner.py --dry-run         # 任务池入口：跑全部任务但不推送
 python runner.py --force           # 任务池入口：强制完整播报
+python runner.py --only chrome_upload --dry-run  # 单独冒烟 chrome 任务（绕过周日门禁）
+python chrome_upload.py --dry-run  # chrome 任务独立冒烟（零凭据）
 
 # 直接调单任务（绕过任务池，调试用）
 python margin_daily.py --dry-run   # 生成全部产物但不推送（验证取数）
