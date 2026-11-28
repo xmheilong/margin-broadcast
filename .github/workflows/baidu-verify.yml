@@ -1,0 +1,64 @@
+name: 验证百度网盘文件 MD5
+
+on:
+  workflow_dispatch:
+    inputs:
+      remote_path:
+        description: '网盘文件完整路径'
+        required: true
+        type: string
+        default: '/apps/文件上传/test/test_238mb.bin'
+      expected_md5:
+        description: '期望的整体 MD5（本地下载文件算出的）'
+        required: true
+        type: string
+        default: '94f34d8e00cfee0fd699f627df956c84'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 查询网盘文件 MD5 并对比
+        env:
+          BAIDU_ACCESS_TOKEN: ${{ secrets.BAIDU_ACCESS_TOKEN }}
+          REMOTE_PATH: ${{ inputs.remote_path }}
+          EXPECTED_MD5: ${{ inputs.expected_md5 }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, sys, urllib.parse, urllib.request
+
+          token = os.environ["BAIDU_ACCESS_TOKEN"]
+          remote = os.environ["REMOTE_PATH"]
+          expected = os.environ["EXPECTED_MD5"].strip().lower()
+          parent = remote.rsplit("/", 1)[0]
+          name = remote.rsplit("/", 1)[1]
+
+          url = ("https://pan.baidu.com/rest/2.0/xpan/file?method=list"
+                 f"&access_token={urllib.parse.quote(token)}"
+                 f"&dir={urllib.parse.quote(parent)}")
+          req = urllib.request.Request(url, headers={"User-Agent": "verify"})
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              data = json.loads(resp.read().decode("utf-8"))
+
+          if data.get("errno", 0) != 0:
+              print(f"::error::列目录失败 errno={data.get('errno')}"); sys.exit(1)
+
+          hit = next((f for f in data.get("list", []) if f.get("filename") == name), None)
+          if not hit:
+              print("::error::网盘上未找到文件:", remote); sys.exit(1)
+
+          actual = (hit.get("md5") or "").lower()
+          size = hit.get("size")
+          print(f"网盘文件: {remote}")
+          print(f"  size = {size}")
+          print(f"  md5  = {actual}")
+          print(f"期望 md5 = {expected}")
+          if actual != expected:
+              print("::error::MD5 不一致，文件可能损坏"); sys.exit(1)
+          print("✅ MD5 一致，文件完整")
+          PY
