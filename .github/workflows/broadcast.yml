@@ -14,6 +14,10 @@ on:
         description: 'dry-run：生成全部产物但跳过飞书推送（验证用）'
         type: boolean
         default: false
+      only:
+        description: '只执行指定任务（留空=全部；如 chrome_upload 用于单独测试）'
+        type: string
+        default: ''
 
 # 同一时间只允许一个任务池在跑（Worker 触发与本机兜底可能同时 dispatch，
 # 后到者排队而非并发；第二个跑起来时数据已入库，走 no_new_data 分支）
@@ -63,6 +67,7 @@ jobs:
           ARGS=""
           if [ "${{ inputs.force }}" = "true" ]; then ARGS="$ARGS --force"; fi
           if [ "${{ inputs.dry }}" = "true" ]; then ARGS="$ARGS --dry-run"; fi
+          if [ -n "${{ inputs.only }}" ]; then ARGS="$ARGS --only ${{ inputs.only }}"; fi
           echo "运行参数: [${ARGS}]"
           python runner.py $ARGS | tee run_result.json
 
