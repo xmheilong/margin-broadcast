@@ -52,7 +52,7 @@ def api_post_json(url, token, payload, retries=2, timeout=30):
     raise RuntimeError(f"API {url} 网络失败（重试 {retries} 次）: {last}")
 
 
-def upload_part(token, remote_path, uploadid, partseq, chunk, retries=2, timeout=30):
+def upload_part(token, remote_path, uploadid, partseq, chunk, retries=4, timeout=120):
     params = urllib.parse.urlencode({
         "method": "upload",
         "access_token": token,
