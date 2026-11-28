@@ -10,38 +10,48 @@ webhook 文字卡片兜底）。
                      ┌──────────────────────────────────────────┐
                      │   每个交易日 16:45（北京时间 = UTC 08:45） │
                      └───────────────┬──────────────────────────┘
+                                     │ 唯一触发源
+                                     ▼
+                     ┌──────────────────────────────────────────┐
+                     │ Cloudflare Worker cron "45 8 * * *"      │
+                     │ 今日已启动过则跳过（margin.olymshop.xyz） │
+                     │ 每次执行写留痕：KV + probe.yml 心跳       │
+                     └───────────────┬──────────────────────────┘
+                                     │ workflow_dispatch (force / dry)
+                                     ▼
+                     ┌──────────────────────────────────────────┐
+                     │ GitHub Actions broadcast.yml             │
+                     │ （GitHub 自带 cron 已停用：触发时间不准） │
+                     └───────────────┬──────────────────────────┘
                                      │
-              ┌──────────────────────┴───────────────────────┐
-              ▼                                              ▼
-┌──────────────────────────┐                    ┌───────────────────────────┐
-│ Cloudflare Worker         │  准时/备用触发器    │ GitHub Actions cron        │
-│ cron "45 8 * * *"         │ ─────────────────▶ │ cron "45 8 * * *"         │
-│ 今日已启动过则跳过         │   workflow_dispatch │ 直接启动同一工作流          │
-│ （margin.olymshop.xyz）   │                    │                           │
-└─────────────┬────────────┘                    └─────────────┬─────────────┘
-              │ 每次执行写留痕：                                ▼
-              │ ① KV（margin-trigger-log）
-              │ ② dispatch probe.yml 心跳
-                                          ┌──────────────────────────────────┐
-                                          │ ubuntu-latest Runner             │
-                                          │  pip install -r requirements.txt │
-                                          │  python margin_daily.py          │
-                                          │    ├─ 东财 datacenter（两融）     │
-                                          │    ├─ 同花顺（板块成交额）        │
-                                          │    ├─ 沪深交易所（成交额/总市值） │
-                                          │    ├─ 腾讯（A股成交额）           │
-                                          │    ├─ matplotlib 图表            │
-                                          │    └─ 飞书图文推送                │
-                                          └───────────────┬──────────────────┘
-                                                          ▼
-                                    累积数据自动 commit 回本仓库（版本化历史）
+                                     ▼
+                     ┌──────────────────────────────────────────┐
+                     │ ubuntu-latest Runner                     │
+                     │  pip install -r requirements.txt         │
+                     │  python runner.py   ← 任务池入口          │
+                     │    ├─ task_margin_daily（两融播报）       │
+                     │    │    ├─ 东财 datacenter（两融）        │
+                     │    │    ├─ 同花顺（板块成交额）           │
+                     │    │    ├─ 沪深交易所（成交额/总市值）    │
+                     │    │    ├─ 腾讯（A股成交额）              │
+                     │    │    ├─ matplotlib 图表               │
+                     │    │    └─ 飞书图文推送                   │
+                     │    └─ …后续任务按注册顺序串行执行         │
+                     └───────────────┬──────────────────────────┘
+                                     ▼
+                    累积数据自动 commit 回本仓库（版本化历史）
 ```
 
-两路触发都指向同一个工作流；`concurrency` 保证同时触发时只串行不并发，
+**2026-11-28 架构调整**：GitHub 自带 cron 实测触发时间不准（晚到数小时），已停用。
+现在 **Cloudflare Worker 是唯一定时触发源**；本机兜底 `nightly.py` 仍可 dispatch
+同一工作流（判据幂等）。所有触发统一走 `workflow_dispatch`。
+
+`broadcast.yml` 调 `runner.py` 而非直接调 `margin_daily.py`：Runner 是**任务池**，
+按 `TASKS` 注册顺序串行执行；新增任务只要写一个函数 + 加一个装饰器，
+不改触发链路。`concurrency` 保证同时触发时只串行不并发，
 第二个跑起来时数据已入库，走 `no_new_data` 分支（不会重复推送完整播报）。
 Worker 侧还有「今日已启动过就跳过」的判断（查 `broadcast.yml` 最近一次 run，
-预检 `per_page=1`——免费层 CPU 10ms，解析大 JSON 会把后续留痕掐断），
-正常日子两路不会都发车。
+预检 `per_page=1`——免费层 CPU 10ms，解析大 JSON 会把后续留痕掐断）。
 
 **Worker 执行留痕**（绕开本机连不上 `workers.dev` / `wrangler tail` 的墙）：
 每次 `scheduled` 无论成功/跳过/出错，都会 ① 写 KV `margin-trigger-log`
@@ -66,10 +76,14 @@ Workers 免费版单次调用 **CPU 上限 10ms**，Python 运行时（Pyodide/W
 ## 仓库结构
 
 ```
-├── margin_daily.py          # 主脚本：取数 + 图表 + 产物 + 飞书推送
+├── runner.py                # 任务池入口：TASKS 注册表 + 串行执行（Actions 由此启动）
+├── queues.py                # 任务池内双队列：download → upload（阶段依赖）
+├── margin_daily.py          # 任务实现：取数 + 图表 + 产物 + 飞书推送（被 runner 调用）
+├── chrome_upload.py         # 任务实现：Chrome 稳定版三平台安装包 → 百度网盘（每周日）
 ├── feishu_app.py            # 飞书自建应用通道（图文消息）
 ├── nightly.py               # 本机备用触发器（Windows 计划任务 22:30 调用）
 ├── deploy_local_task.ps1    # 注册上面那个计划任务的脚本（需手动执行一次）
+├── baidu_upload.py          # 百度网盘 PCS 分片上传（独立工具，与播报主链路无关）
 ├── lib/
 │   ├── astock.py            # astock shim（东财/腾讯数据层）
 │   └── _astock_impl.py      # astock 真身（自包含，无外部路径依赖）
@@ -78,16 +92,40 @@ Workers 免费版单次调用 **CPU 上限 10ms**，Python 运行时（Pyodide/W
 ├── exchange_mv_history.csv  # 累积数据：交易所成交额/总市值 1100+ 交易日（勿手删；行数以文件为准）
 ├── board_turnover_cache.json# 板块成交额滚动缓存（7 天）
 ├── .github/workflows/
-│   ├── broadcast.yml        # GitHub Actions 定时工作流（真正的播报）
-│   └── probe.yml            # Worker 心跳探针（每次 scheduled 留痕，不推飞书）
+│   ├── broadcast.yml        # 任务池工作流（由 Worker dispatch；cron 已停用）
+│   ├── probe.yml            # Worker 心跳探针（每次 scheduled 留痕，不推飞书）
+│   └── baidu-upload-test.yml# 百度网盘上传链路测试（手动触发，独立）
 └── cloudflare-worker/       # Cloudflare Worker 触发器（已部署 margin-broadcast-trigger，
                              #   自定义域 margin.olymshop.xyz，详见其 README）
 ```
 
+## 任务池：新增任务
+
+流程总览、任务清单、双队列（下载→上传阶段依赖）、添加/卸载步骤见 [`docs/FLOW.md`](docs/FLOW.md)（Mermaid 图）。
+
+所有定时任务由 `runner.py` 的 `TASKS` 注册表串行执行。新增一个任务只需两步：
+
+```python
+# runner.py
+@register("my_task")
+def task_my_task(ctx):
+    # ctx: {"dry_run": bool, "force": bool, "rebuild": bool}
+    # 依赖在函数内部 import（顶层 import 会拖垮整个池子）
+    ...
+    return {"ok": True, "status": "ok", "message": "..."}
+```
+
+- 返回值 dict 会被收集进汇总 JSON 的 `tasks` 数组；抛异常会被捕获，**不阻断后续任务**。
+- 本地验证：`python runner.py --list`（零依赖）、`python runner.py --only my_task --dry-run`。
+- Worker 与 `broadcast.yml` 无需改动：它们只认 `force` / `dry` 两个通用开关。
+- 注意：需推送飞书的任务请复用 `feishu_app` / `baidu_upload` 等既有通道；
+  `margin_daily` 的输出 JSON 契约（`status` / `feishu_ok`）会被汇总透传，
+  供 `broadcast.yml` 校验步骤判读。
+
 ## 备用触发器（本机，可选）
 
-GitHub 免费仓的 `schedule` 存在排队延迟（实测晚到 5 小时以上），甚至可能静默跳过。
-`nightly.py` 提供本机兜底，三级递进：
+GitHub 自带 `schedule` 因触发时间不准已停用（2026-11-28）；
+Cloudflare Worker 现为唯一常规触发源。`nightly.py` 提供本机兜底，三级递进：
 
 1. **判「该播的播了没」**——直连东财取交易所最新两融交易日，与仓库
    `两融历史数据.csv` 最后一行日期比对。仓库没跟上 → 该播未播。
@@ -123,6 +161,13 @@ python nightly.py --dry      # dispatch 时带 dry-run（不推飞书）
 | `FEISHU_APP_SECRET` | 飞书自建应用 App Secret | 是 |
 | `FEISHU_CHAT_ID` | 飞书群 chat_id（`oc_` 开头） | 是 |
 | `FEISHU_WEBHOOK_URL` | 群自定义机器人 webhook 地址（兜底通道；不配则只用应用通道） | 否 |
+| `BAIDU_ACCESS_TOKEN` | 百度网盘 PCS 上传（`chrome_upload` 任务 + `baidu-upload-test.yml` 用） | 否（chrome 任务必填） |
+
+> chrome 任务下载**稳定版三平台**（win64 MSI / mac Universal dmg / linux64 deb），
+> 按平台分目录存到 `/apps/文件上传/chrome/{win64,mac,linux64}/`；
+> 三平台全下载成功才上传。可选环境变量：`CHROME_WIN_URL` / `CHROME_MAC_URL` /
+> `CHROME_LINUX_URL`（各自覆盖下载源）、`CHROME_REMOTE_BASE`（默认 `/apps/文件上传/chrome`）、
+> `CHROME_TMP_DIR`（默认系统临时目录）。详见 [`docs/FLOW.md`](docs/FLOW.md)。
 
 > Worker 侧另有 Cloudflare secrets：`GH_PAT`（GitHub fine-grained token，Actions RW，
 > 用于查 run + dispatch）与 `TRIGGER_TOKEN`（手动验收口令），
@@ -134,9 +179,15 @@ python nightly.py --dry      # dispatch 时带 dry-run（不推飞书）
 pip install -r requirements.txt
 cp .env.example .env   # 填入四个飞书变量后 source/export
 
+python runner.py --list            # 列出任务池里的任务（零依赖）
+python runner.py --dry-run         # 任务池入口：跑全部任务但不推送
+python runner.py --force           # 任务池入口：强制完整播报
+
+# 直接调单任务（绕过任务池，调试用）
 python margin_daily.py --dry-run   # 生成全部产物但不推送（验证取数）
 python margin_daily.py             # 正常运行
 python margin_daily.py --force     # 强制完整播报
+python margin_daily.py --rebuild   # 只重建产物、不推送
 python margin_daily.py --backfill  # 独立回填交易所历史（慢任务，单独跑）
 ```
 
@@ -148,7 +199,8 @@ python margin_daily.py --backfill  # 独立回填交易所历史（慢任务，�
 - 凭据：wrangler OAuth 登录态；Worker secrets `GH_PAT` + `TRIGGER_TOKEN`
 - 日常验收一条命令：`curl https://margin.olymshop.xyz/healthz`
 - 详细部署与 5 个关键坑见 [`cloudflare-worker/README.md`](cloudflare-worker/README.md)。
-  Worker 上线前 GitHub 自己的 cron 已能独立完成每日播报；Worker 是准时性备份 + 留痕探针。
+  2026-11-28 起 GitHub 自带 cron 已停用（触发时间不准），Worker 是**唯一常规触发源**；
+  它 dispatch `broadcast.yml` → `runner.py` 任务池，同时以 KV + probe 心跳留痕。
 
 ## 数据与产物说明
 
