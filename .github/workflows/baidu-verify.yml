@@ -48,8 +48,8 @@ jobs:
           if data.get("errno", 0) != 0:
               print(f"::error::列目录失败 errno={data.get('errno')}"); sys.exit(1)
 
-          print("目录原始响应:", json.dumps(data, ensure_ascii=False)[:1500])
-          hit = next((f for f in data.get("list", []) if f.get("filename") == name), None)
+          hit = next((f for f in data.get("list", [])
+                      if f.get("server_filename") == name or f.get("filename") == name), None)
           if not hit:
               print("::error::网盘上未找到文件:", remote); sys.exit(1)
 
