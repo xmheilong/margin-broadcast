@@ -2,14 +2,12 @@
 # -*- coding: utf-8 -*-
 """Chrome 稳定版三平台安装包 → 百度网盘（每周日任务，由 runner.py 调度）。
 
-架构（2026-11-28 改为百度离线下载）：
-    旧方案：GitHub Runner 下载 625MB → 分片上传到百度网盘（慢、易超时）
-    新方案：HEAD 取 ETag → 网盘查 state 标记 → 命中则跳过；
-            未命中则调 cloud_dl 让百度服务器直接从 Google URL 拉取（秒传优先），
-            全程不经 GitHub Runner，零下载零上传。
-
-标记文件把三个 ETag 编码进文件名（state_w{etag}_m{etag}_l{etag}.json），
-只在三平台离线任务全部成功后才写入，避免"标记已写但文件没拿到"。
+架构（2026-11-28 改为百度离线下载 + 版本目录隔离）：
+    旧方案：GitHub Runner 下载 625MB → 分片上传（慢、易超时）
+    中间方案：cloud_dl 直落平台目录 → 版本更新遇同名，百度自动加 (1)/(2) 副本
+    当前方案：HEAD 取 ETag → 按 ETag 分版本子目录 → 只拉缺失平台。
+              save_path 传 {平台目录}/{etag}/，百度在该目录内创建原名文件；
+              每个版本一个独立目录，永不撞名，也不需要 state 标记文件。
 
 鉴权：cloud_dl 是网页端离线下单接口，用 BDUSS Cookie（不是 OAuth token）：
     BAIDU_BDUSS / BAIDU_STOKEN / BAIDU_CVSRF 从 GitHub Secrets 注入。
@@ -34,7 +32,6 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 REMOTE_BASE = os.environ.get("CHROME_REMOTE_BASE", "/apps/文件上传/chrome")
 
 PLATFORMS = [
@@ -131,13 +128,15 @@ def http_head_etag(url):
         return ""
 
 
-def state_filename(etags):
-    """state_w{etag}_m{etag}_l{etag}.json（ETag 里的引号已剥，只留安全字符）。"""
-    def safe(s):
-        return "".join(c for c in s if c.isalnum() or c in "-_") or "na"
-    return "state_w{}_m{}_l{}.json".format(
-        safe(etags.get("win64", "")), safe(etags.get("mac", "")), safe(etags.get("linux64", ""))
-    )
+def version_dir(remote_dir, etag):
+    """版本子目录：{remote_dir}/{etag}/，如 .../linux64/73336d9/。
+
+    ETag 是 Google 官方稳定版的版本标识，随版本变化。cloud_dl 落盘时把
+    save_path 当目录，在里面创建原名文件——用版本目录隔离开不同版本，
+    就不会触发百度的 (1)/(2) 自动重命名。
+    """
+    safe = "".join(c for c in etag if c.isalnum() or c in "-_") or "na"
+    return "{}/{}".format(remote_dir.rstrip("/"), safe)
 
 
 def xpan_list(dir_path):
@@ -151,16 +150,16 @@ def xpan_list(dir_path):
     return [f.get("name") or f.get("server_filename") for f in (data.get("list") or [])]
 
 
-def netdisk_has_state(etags):
-    """网盘上是否已有当前版本的 state 标记。异常一律降级为 False（漏传代价 > 重复代价）。"""
+def version_synced(p, etag):
+    """某平台的版本目录里是否已有安装包。异常降级为 False（漏传代价 > 重复代价）。"""
+    d = version_dir(p["remote_dir"], etag)
     try:
-        names = xpan_list(REMOTE_BASE)
+        names = xpan_list(d)
     except Exception as e:
-        return False, "网盘 list 失败，跳过预检: {!r}".format(e)
-    name = state_filename(etags)
-    if name in names:
-        return True, "网盘已有标记 {}（三平台均为当前版本）".format(name)
-    return False, "标记 {} 不在网盘（需离线拉取）".format(name)
+        return False, "list {} 失败: {!r}".format(d, e)
+    if p["filename"] in names:
+        return True, "{} 已在网盘 {}".format(p["key"], d)
+    return False, "{} 缺 {}".format(p["key"], d)
 
 
 def cloud_dl_add(source_url, save_dir):
@@ -215,101 +214,79 @@ def cloud_dl_wait(task_ids, timeout=CHECK_TIMEOUT):
     return True, "全部 {} 个离线任务完成".format(len(task_ids))
 
 
-def write_state_marker(etags):
-    """三平台全部成功后，在网盘写标记文件（文件名即状态，内容仅供参考）。
-
-    复用 baidu_upload.py 上传一个几百字节的小文件——不经 625MB 传输，很快。
-    失败只告警不致命：下次会重新拉取，不会漏文件。
-    """
-    import subprocess
-    token = os.environ.get("BAIDU_ACCESS_TOKEN", "")
-    if not token:
-        print("[chrome:state] 无 BAIDU_ACCESS_TOKEN，跳过写标记", file=sys.stderr)
-        return
-    name = state_filename(etags)
-    tmp = os.path.join(BASE_DIR, ".{}.tmp".format(name))
-    try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(json.dumps({
-                "etags": etags,
-                "written_at": datetime.datetime.now().isoformat(timespec="seconds"),
-            }, ensure_ascii=False))
-        cmd = [sys.executable, os.path.join(BASE_DIR, "baidu_upload.py"),
-               tmp, "{}/{}".format(REMOTE_BASE, name), "--part-size", "4"]
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", timeout=300)
-        if proc.returncode != 0:
-            print("[chrome:state] 写标记失败: {}".format(
-                (proc.stderr or proc.stdout)[-300:]), file=sys.stderr)
-        else:
-            print("[chrome:state] 已写标记 {}".format(name), file=sys.stderr)
-    except Exception as e:
-        print("[chrome:state] 写标记异常: {!r}".format(e), file=sys.stderr)
-    finally:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-
-
 def run(ctx):
-    """任务入口：HEAD ETag → 网盘预检 → 离线拉取三平台 → 写 state 标记。"""
+    """任务入口：HEAD ETag → 逐平台查版本目录 → 只拉缺失平台。"""
     dry = ctx.get("dry_run", False)
 
     # 1) 取三平台当前 ETag
     etags = {}
     for p in PLATFORMS:
         etags[p["key"]] = http_head_etag(p["url"])
+        if not etags[p["key"]]:
+            # ETag 拿不到就没法定位版本目录，本平台跳过（下次再试），不误下单
+            print("[chrome] {} ETag 为空，本平台跳过".format(p["key"]), file=sys.stderr)
 
     if dry:
         print("[chrome] dry-run: 跳过预检与离线拉取", file=sys.stderr)
-        tasks = [{"name": "离线拉取 {}".format(p["label"]), "ok": True, "dry_run": True}
+        tasks = [{"name": "离线拉取 {}".format(p["label"]), "ok": True, "dry_run": True,
+                  "version_dir": version_dir(p["remote_dir"], etags[p["key"]])}
                  for p in PLATFORMS]
         return {"ok": True, "status": "ok",
                 "message": "dry-run (3 平台离线拉取跳过)",
                 "stages": {"download": tasks, "upload": []}}
 
-    # 2) 预检：网盘已有当前版本标记 → 整段跳过
-    if not ctx.get("force"):
-        has, why = netdisk_has_state(etags)
-        print("[chrome:state] 预检: {}".format(why), file=sys.stderr)
-        if has:
-            return {"ok": True, "status": "up_to_date", "message": why,
-                    "stages": {"download": [], "upload": []}}
+    # 2) 逐平台预检：版本目录里已有安装包 → 该平台跳过
+    missing = []
+    already = []
+    for p in PLATFORMS:
+        etag = etags[p["key"]]
+        if not etag:
+            continue
+        ok, why = version_synced(p, etag)
+        print("[chrome:state] {}".format(why), file=sys.stderr)
+        if ok:
+            already.append(p["key"])
+        else:
+            missing.append(p)
 
-    # 3) 提交三个离线下载任务（百度服务器直接拉 Google URL）
-    #    注：百度 cloud_dl 落盘遇同名会自动加 (1)/(2)。filemanager delete 从
-    #    Actions 出口 IP 调会触发百度风控（errno=132 需滑块验证），故不做删旧，
-    #    接受每次版本更新多一个副本（一年约 13 次），由用户定期手动清理。
+    # 3) 仅对缺失平台提交离线下载任务（save_path = 版本目录）
     task_ids = []
     submitted = []
-    for p in PLATFORMS:
+    if ctx.get("force"):
+        missing = PLATFORMS  # --force 强制全量重拉（仍进各自版本目录，不撞名）
+    for p in missing:
+        vdir = version_dir(p["remote_dir"], etags[p["key"]])
         try:
-            tid = cloud_dl_add(p["url"], p["remote_dir"])
+            tid = cloud_dl_add(p["url"], vdir)
             task_ids.append(tid)
             submitted.append({"name": "离线拉取 {}".format(p["label"]),
-                              "ok": True, "task_id": tid})
+                              "ok": True, "task_id": tid, "version_dir": vdir})
         except Exception as e:
             submitted.append({"name": "离线拉取 {}".format(p["label"]),
-                              "ok": False, "status": "error", "message": repr(e)})
+                              "ok": False, "status": "error", "message": repr(e),
+                              "version_dir": vdir})
+
     if not task_ids:
-        return {"ok": False, "status": "error", "message": "三个离线任务全部提交失败",
+        if already and not submitted:
+            return {"ok": True, "status": "up_to_date",
+                    "message": "三平台版本目录均已存在: {}".format(already),
+                    "stages": {"download": [], "upload": []}}
+        return {"ok": False, "status": "error", "message": "离线任务全部提交失败",
                 "stages": {"download": submitted, "upload": []}}
 
     # 4) 等待任务完成
     ok, why = cloud_dl_wait(task_ids)
     for r in submitted:
-        if r.get("ok") and not r.get("dry_run"):
+        if r.get("ok"):
             r["detail"] = why
     if not ok:
         return {"ok": False, "status": "error", "message": why,
                 "stages": {"download": submitted, "upload": []}}
 
-    # 5) 三平台全成功 → 写标记（下次预检命中即可跳过）
-    write_state_marker(etags)
     return {"ok": True, "status": "ok",
-            "message": "三平台离线拉取完成（不经 Runner 中转）: {}".format(why),
-            "stages": {"download": submitted, "upload": []}}
+            "message": "离线拉取完成 {}（版本目录隔离，无 (1) 副本）: {}".format(
+                [r.get("version_dir") for r in submitted], why),
+            "stages": {"download": submitted, "upload": [], "already_ok": already}}
 
 
 def is_sunday():
