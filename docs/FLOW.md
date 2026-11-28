@@ -15,7 +15,7 @@ flowchart TD
     D --> E["python runner.py"]
     E --> F["读取 TASKS 注册表<br/>按调度规则筛出今日任务"]
     F --> G1["task_margin_daily<br/>工作日"]
-    F --> G2["task_chrome_upload<br/>每周日"]
+    F --> G2["task_download_queue<br/>每周日 · 清单驱动"]
     G1 --> H1["取数 → 图表/HTML/xlsx → 飞书播报"]
     G2 --> H2["HEAD 取 3 平台 ETag"]
     H2 --> H2a{"版本目录 {etag}/<br/>已有安装包？"}
@@ -45,9 +45,16 @@ flowchart LR
 | 任务名 | 调度 | 实现状态 | 代码位置 |
 |---|---|---|---|
 | `margin_daily` | 工作日（周末走 `no_new_data` 分支，只发提示） | **已实现并注册** | `runner.py` → `margin_daily.py` |
-| `chrome_upload` | 每周日（非周日自动跳过） | **已实现并注册** | `runner.py` → `chrome_upload.py` → 百度 `cloud_dl`（离线下载） |
+| `download_queue` | 每周日（非周日自动跳过） | **已实现并注册** | `runner.py` → `download_queue.py` → `baidu_offline.py` |
+| `chrome_upload` | （兼容别名） | **已实现并注册** | 转调 `download_queue` |
 
-### chrome_upload 实现说明（稳定版 · 三平台）
+### download_queue 实现说明（清单驱动的下载队列）
+
+新增下载任务只需在 `download_queue.py` 顶部 `JOBS` 加一条 dict（key/name/url/filename/remote_dir），
+队列自动做版本隔离、增量预检、下单、轮询；单作业失败不阻断其他。
+当前 JOBS 含 chrome 三平台。通用能力在 `baidu_offline.py`（`sync_job()`）。
+
+### chrome 三平台作业说明（稳定版）
 
 | 平台 | 下载源（官方，URL 始终指向最新稳定版） | 网盘目录 |
 |---|---|---|
@@ -69,19 +76,19 @@ flowchart LR
   `BAIDU_CVSRF`（GitHub Secrets，从浏览器 Cookie 取），**不是** OAuth token。
 - **失败降级**：HEAD / list / 下单任一异常都不误判"已最新"，照常重新拉取。
 - **下载源覆盖**：`CHROME_WIN_URL` / `CHROME_MAC_URL` / `CHROME_LINUX_URL` 各自可覆盖。
-- **调度**：`task_chrome_upload` 检查 `weekday()==6`，非周日返回 `skipped`；
-  `--force` 或 `--only chrome_upload` 可强制（测试/补跑）。
+- **调度**：`task_download_queue` 检查 `weekday()==6`，非周日返回 `skipped`；
+  `--force` 或 `--only download_queue` 可强制（旧名 `chrome_upload` 为兼容别名）。
 - **周日触发**：Worker 每天 08:45 UTC 都会 dispatch，任务池内按 weekday 过滤，
   无需 Worker 改 cron。
 - **未做**：拉取成功后暂不飞书通知（如需可复用 `feishu_app.send_text`）。
 
 ## 3. Chrome 离线下载链路（cloud_dl）
 
-`chrome_upload` 直接调百度离线下载接口，不再用 `queues.StageQueues` 下载上传：
+队列逐个作业调 `baidu_offline.sync_job()`，不再用 `queues.StageQueues` 下载上传：
 
 ```mermaid
 flowchart TD
-    S["task_chrome_upload(ctx)"] --> H["HEAD 三平台 URL<br/>取 ETag（随版本变化）"]
+    S["task_download_queue(ctx)"] --> H["每个作业 HEAD 源 URL<br/>取 ETag（随版本变化）"]
     H --> Q{"逐平台 xpan list<br/>版本目录 {etag}/ 有包？"}
     Q -->|全有| SKIP["up_to_date<br/>整段跳过"]
     Q -->|缺平台| A1["cloud_dl add_task<br/>save_path = {平台}/{etag}/"]
@@ -122,14 +129,18 @@ classDiagram
     class task_margin_daily {
         +call(ctx) dict
     }
+    class task_download_queue {
+        +call(ctx) dict
+    }
     class task_chrome_upload {
         +call(ctx) dict
     }
     runner "1" o-- "*" TASKS
     TASKS --> task_margin_daily : 已注册
-    TASKS --> task_chrome_upload : 已注册
+    TASKS --> task_download_queue : 已注册
+    TASKS --> task_chrome_upload : 兼容别名
     TaskContext --> task_margin_daily : ctx
-    TaskContext --> task_chrome_upload : ctx
+    TaskContext --> task_download_queue : ctx
 ```
 
 约定：
@@ -182,12 +193,13 @@ flowchart LR
 ```bash
 python runner.py --list                          # 零依赖列出任务
 python queues.py                                 # 双队列自检（通用工具，chrome 已不用）
-python chrome_upload.py --dry-run                # chrome 任务独立冒烟（零凭据）
+python download_queue.py --dry-run              # 下载队列冒烟（零凭据，显示各作业版本目录）
+python chrome_upload.py --dry-run                # [兼容层] 同上
 python runner.py --only margin_daily --dry-run   # 单任务（需业务依赖）
-python runner.py --only chrome_upload --dry-run  # 强制绕过周日门禁 + dry-run
+python runner.py --only download_queue --dry-run # 强制绕过周日门禁 + dry-run
 curl "https://margin.olymshop.xyz/trigger?token=<TRIGGER_TOKEN>&dry=1&force=1"
 
 # Actions 里单独真实跑 chrome（验证 BDUSS 等 Secrets）：
-#   broadcast.yml → Run workflow → only=chrome_upload, force=true
+#   broadcast.yml → Run workflow → only=download_queue, force=true
 # 日志应见 3 条 "cloud_dl add_task → .../{etag}/"（或全命中时 up_to_date），约 1 分钟完成。
 ```
