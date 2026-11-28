@@ -166,14 +166,14 @@ python nightly.py --dry      # dispatch 时带 dry-run（不推飞书）
 | `BAIDU_BDUSS` | 百度网页登录 cookie（`chrome_upload` 离线下载鉴权，必需） | 否（chrome 任务必填） |
 | `BAIDU_STOKEN` | 百度 `STOKEN` cookie（离线下载鉴权，必需） | 否（chrome 任务必填） |
 | `BAIDU_CVSRF` | 百度 `csrfToken`（即 `bdstoken`，离线下单必需） | 否（chrome 任务必填） |
-| `BAIDU_ACCESS_TOKEN` | 百度 OAuth token（仅写 state 标记文件 + `baidu-upload-test.yml` 用） | 否 |
+| `BAIDU_ACCESS_TOKEN` | 百度 OAuth token（仅 `baidu-upload-test.yml` 用；chrome 任务不需要） | 否 |
 
-> **chrome 任务改为百度离线下载**（2026-11-28）：不再由 GitHub Runner 下载 625MB
-> 再分片上传（慢且常超时），而是 `HEAD` 取三平台 ETag → 网盘查 state 标记 →
-> 未命中则调百度 `cloud_dl`，让百度服务器直接从 Google 官方 URL 拉取（常秒传命中），
-> **全程不经 Runner 中转**。稳定版三平台按平台存到 `/apps/文件上传/chrome/{win64,mac,linux64}/`。
-> 标记文件名编码三个 ETag（`state_w…_m…_l….json`），只在三平台全部成功后才写，
-> 下次预检命中即跳过。可选环境变量：`CHROME_WIN_URL` / `CHROME_MAC_URL` /
+> **chrome 任务改为百度离线下载 + 版本目录隔离**（2026-11-28）：不再由 Runner
+> 下载 625MB 再分片上传。`HEAD` 取三平台 ETag → 检查网盘版本目录
+> `/apps/文件上传/chrome/{win64,mac,linux64}/{etag}/` 是否已有安装包 → 只拉缺失平台，
+> 调百度 `cloud_dl` 让百度服务器直连 Google 官方 URL（常秒传），**全程不经 Runner**。
+> ETag 作版本目录名，每个版本一个独立目录，**永不产生 `(1)` 重复副本**；
+> 下次运行预检命中即整段跳过。可选环境变量：`CHROME_WIN_URL` / `CHROME_MAC_URL` /
 > `CHROME_LINUX_URL`（覆盖下载源）、`CHROME_REMOTE_BASE`（默认 `/apps/文件上传/chrome`）。
 > BDUSS/STOKEN 从浏览器登录 pan.baidu.com 后 F12 取，是长期登录凭据，请妥善保管。
 > 详见 [`docs/FLOW.md`](docs/FLOW.md)。
