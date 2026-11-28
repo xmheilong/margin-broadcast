@@ -22,6 +22,10 @@ on:
         description: '只探测 xpan list 接口（只读，不上传；验证 chrome_upload 的状态存储方案）'
         type: boolean
         default: false
+      probe_offline:
+        description: '只探测 cloud_dl 离线下载接口鉴权（只读查询，不建任务）'
+        type: boolean
+        default: false
       method:
         description: '上传方式（大文件必须 chunked）'
         type: choice
@@ -88,8 +92,43 @@ jobs:
               print("::error::list 接口三种参数组合均失败"); sys.exit(1)
           PYEOF
 
+      - name: 探测 cloud_dl 离线下载接口（只读查询）
+        if: ${{ inputs.probe_offline }}
+        env:
+          BAIDU_ACCESS_TOKEN: ${{ secrets.BAIDU_ACCESS_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import json, os, urllib.error, urllib.parse, urllib.request
+          token = os.environ.get("BAIDU_ACCESS_TOKEN", "")
+          ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36"
+          # cloud_dl 是网页端接口（BDUSS 鉴权），这里试 OAuth token 是否被接受
+          url = "https://pan.baidu.com/rest/2.0/services/cloud_dl"
+          params = {"method": "query_task", "app_id": 250528, "clienttype": 0,
+                    "access_token": token}
+          req = urllib.request.Request(url + "?" + urllib.parse.urlencode(params),
+                                       headers={"User-Agent": ua})
+          try:
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  body = r.read().decode("utf-8", errors="replace")
+              print("HTTP 200 body:", body[:800])
+          except urllib.error.HTTPError as e:
+              print("HTTP", e.code, "body:", e.read().decode("utf-8", errors="replace")[:800])
+          except Exception as e:
+              print("异常:", repr(e))
+
+          # 对照：xpan 官方接口用同一个 token 是正常的
+          url2 = "https://pan.baidu.com/rest/2.0/xpan/nas?method=uinfo&access_token=" + urllib.parse.quote(token)
+          req2 = urllib.request.Request(url2, headers={"User-Agent": ua})
+          try:
+              with urllib.request.urlopen(req2, timeout=30) as r:
+                  print("xpan uinfo:", r.read().decode("utf-8", errors="replace")[:300])
+          except urllib.error.HTTPError as e:
+              print("xpan uinfo HTTP", e.code, e.read().decode("utf-8", errors="replace")[:300])
+          PYEOF
+
       - name: 准备上传文件
-        if: ${{ !inputs.probe_list }}
+        if: ${{ !inputs.probe_list && !inputs.probe_offline }}
         id: prep
         env:
           SIZE_TEST: ${{ inputs.size_test }}
@@ -108,7 +147,7 @@ jobs:
           fi
 
       - name: 分片上传（precreate → 逐片 → create）
-        if: ${{ !inputs.probe_list && inputs.method == 'chunked' }}
+        if: ${{ !inputs.probe_list && !inputs.probe_offline && inputs.method == 'chunked' }}
         env:
           BAIDU_ACCESS_TOKEN: ${{ secrets.BAIDU_ACCESS_TOKEN }}
           APP_DIR: ${{ inputs.app_dir }}
@@ -120,7 +159,7 @@ jobs:
           time python3 baidu_upload.py "$LOCAL_FILE" "$REMOTE_PATH" --part-size 4
 
       - name: 单次上传（对照，大文件会 500）
-        if: ${{ !inputs.probe_list && inputs.method == 'direct' }}
+        if: ${{ !inputs.probe_list && !inputs.probe_offline && inputs.method == 'direct' }}
         env:
           BAIDU_ACCESS_TOKEN: ${{ secrets.BAIDU_ACCESS_TOKEN }}
           APP_DIR: ${{ inputs.app_dir }}
