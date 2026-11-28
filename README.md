@@ -79,9 +79,11 @@ Workers 免费版单次调用 **CPU 上限 10ms**，Python 运行时（Pyodide/W
 
 ```
 ├── runner.py                # 任务池入口：TASKS 注册表 + 串行执行（Actions 由此启动）
-├── queues.py                # 通用双队列工具（download → upload 阶段依赖；chrome 已改离线下载，不再使用）
+├── queues.py                # 通用双队列工具（download → upload 阶段依赖；下载任务已不用）
 ├── margin_daily.py          # 任务实现：取数 + 图表 + 产物 + 飞书推送（被 runner 调用）
-├── chrome_upload.py         # 任务实现：Chrome 三平台 → 百度网盘（百度离线下载，零中转）
+├── download_queue.py        # 下载队列任务：顶部 JOBS 清单 + 周日调度（新增下载只加一条 dict）
+├── baidu_offline.py         # 百度离线下载通用库（鉴权/ETag/版本目录/下单/轮询/sync_job）
+├── chrome_upload.py         # [兼容层] 转调 download_queue，保留旧调用方式
 ├── feishu_app.py            # 飞书自建应用通道（图文消息）
 ├── nightly.py               # 本机备用触发器（Windows 计划任务 22:30 调用）
 ├── deploy_local_task.ps1    # 注册上面那个计划任务的脚本（需手动执行一次）
@@ -101,9 +103,30 @@ Workers 免费版单次调用 **CPU 上限 10ms**，Python 运行时（Pyodide/W
                              #   自定义域 margin.olymshop.xyz，详见其 README）
 ```
 
+## 新增下载任务（清单驱动）
+
+下载类任务统一由 `download_queue.py` 管理，**新增下载只需在文件顶部 `JOBS` 清单加一条 dict**：
+
+```python
+{
+    "key": "chrome_plugin_x",           # 唯一标识
+    "name": "Chrome 插件 x",            # 显示名
+    "url": "https://.../plugin_x.crx",  # 源 URL
+    "filename": "plugin_x.crx",         # 落盘文件名
+    "remote_dir": "/apps/文件上传/chrome/plugins",  # 网盘子目录
+}
+```
+
+队列自动做：`HEAD` 取 ETag → 按 ETag 建版本目录（永不产生 `(1)` 副本）→
+增量预检（已同步就跳过）→ 百度 `cloud_dl` 下单 → 轮询完成。单作业失败不阻断其他。
+
+周日统一跑全部作业；`--force` 强制全量重拉；`--only download_queue` 单独跑。
+旧名 `chrome_upload` 是兼容别名，仍可 `only=chrome_upload` 调用。
+设计文档见 [`docs/plans/2026-11-28-download-queue-design.md`](docs/plans/2026-11-28-download-queue-design.md)。
+
 ## 任务池：新增任务
 
-流程总览、任务清单、chrome 离线下载链路、添加/卸载步骤见 [`docs/FLOW.md`](docs/FLOW.md)（Mermaid 图）。
+流程总览、任务清单、chrome 下载链路、添加/卸载步骤见 [`docs/FLOW.md`](docs/FLOW.md)（Mermaid 图）。
 
 所有定时任务由 `runner.py` 的 `TASKS` 注册表串行执行。新增一个任务只需两步：
 
