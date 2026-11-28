@@ -1,10 +1,9 @@
 name: 两融每日播报
 
+# 2026-11-28 起：GitHub 自带 cron 已停用（实测触发时间不准、可能晚到数小时）。
+# 唯一触发源改为 Cloudflare Worker cron（UTC 08:45 = 北京时间 16:45）dispatch 本工作流；
+# 本机兜底 nightly.py 仍 dispatch 同一工作流。所有触发统一走 workflow_dispatch。
 on:
-  schedule:
-    # 北京时间 16:45（UTC+8，中国无夏令时）。两融数据为交易所 T+1 发布，
-    # 16:45 运行时取到的是前一交易日数据（设计如此）。
-    - cron: '45 8 * * *'
   workflow_dispatch:
     inputs:
       force:
@@ -16,7 +15,7 @@ on:
         type: boolean
         default: false
 
-# 同一时间只允许一个播报任务在跑（Cloudflare Worker 与本 cron 可能同时触发，
+# 同一时间只允许一个任务池在跑（Worker 触发与本机兜底可能同时 dispatch，
 # 后到者排队而非并发；第二个跑起来时数据已入库，走 no_new_data 分支）
 concurrency:
   group: margin-broadcast
@@ -50,7 +49,7 @@ jobs:
       - name: 安装依赖
         run: pip install -r requirements.txt
 
-      - name: 运行播报
+      - name: 运行任务池
         env:
           FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
           FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
@@ -65,7 +64,7 @@ jobs:
           if [ "${{ inputs.force }}" = "true" ]; then ARGS="$ARGS --force"; fi
           if [ "${{ inputs.dry }}" = "true" ]; then ARGS="$ARGS --dry-run"; fi
           echo "运行参数: [${ARGS}]"
-          python margin_daily.py $ARGS | tee run_result.json
+          python runner.py $ARGS | tee run_result.json
 
       - name: 校验结果（推送失败则标红任务）
         if: ${{ env.HAS_FEISHU == 'true' }}
