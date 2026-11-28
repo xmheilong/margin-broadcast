@@ -18,10 +18,10 @@ flowchart TD
     F --> G2["task_chrome_upload<br/>每周日"]
     G1 --> H1["取数 → 图表/HTML/xlsx → 飞书播报"]
     G2 --> H2["HEAD 取 3 平台 ETag"]
-    H2 --> H2a{"网盘已有 state 标记？"}
-    H2a -->|是| H2b["up_to_date<br/>整段跳过"]
-    H2a -->|否| H2c["百度 cloud_dl 离线拉取<br/>服务器直连 Google URL，不经 Runner"]
-    H2c --> H2d["3 平台任务全成功<br/>写 state 标记（含 ETag）"]
+    H2 --> H2a{"版本目录 {etag}/<br/>已有安装包？"}
+    H2a -->|全有| H2b["up_to_date<br/>整段跳过"]
+    H2a -->|缺平台| H2c["百度 cloud_dl 离线拉取<br/>save_path={平台}/{etag}/ 不经 Runner"]
+    H2c --> H2d["落盘到版本目录<br/>与旧版本物理隔离，无 (1) 副本"]
     H1 --> I["执行汇总 JSON<br/>status / feishu_ok"]
     H2 --> I
     I --> J{"校验通过？"}
@@ -58,15 +58,15 @@ flowchart LR
 - **零 Runner 中转**（2026-11-28 改造）：旧方案在 Runner 下载 625MB 再分片上传，
   慢且频繁 write timeout。现在改为百度 `cloud_dl` 离线下载——百度服务器直接
   从 Google URL 拉取，常命中秒传（`rapid_download=1`），全程不经 Runner。
-- **版本预检**：`HEAD` 三平台 URL 取 ETag → xpan list 查网盘根目录是否有
-  `state_w{etag}_m{etag}_l{etag}.json` 标记。命中则 `up_to_date` 整段跳过。
-  三平台 ETag 都来自官方稳定版入口（随版本更新自动变化）。
-- **标记只在成功后写**：三个离线任务全部完成才写 state 标记，避免"标记已写但文件没拿到"。
-  标记是个几百字节的小文件，复用 `baidu_upload.py` 上传（走 `BAIDU_ACCESS_TOKEN`），
-  失败只告警不致命——下次会重拉，不会漏文件。
+- **版本目录隔离**：`HEAD` 三平台 URL 取 ETag → xpan list 查
+  `/apps/文件上传/chrome/{平台}/{etag}/` 里是否已有安装包。缺哪个平台就只拉哪个，
+  全有则 `up_to_date` 整段跳过。`save_path` 传版本目录，百度在里面创建原名文件——
+  **每个版本一个独立目录，永不产生 `(1)` 副本**。
+- **为什么不用 state 标记**：早期方案把 ETag 编码进标记文件名，但删旧文件触发
+  百度风控（`filemanager delete` errno=132）；版本目录隔离无需任何删除/重命名，
+  从源头规避，也省掉 `BAIDU_ACCESS_TOKEN` 依赖。
 - **鉴权**：`cloud_dl` 是网页端接口，用 `BAIDU_BDUSS` / `BAIDU_STOKEN` /
-  `BAIDU_CVSRF`（GitHub Secrets，从浏览器 Cookie 取），**不是** OAuth token
-  ——后者只用于写标记文件和 `baidu-upload-test.yml`。
+  `BAIDU_CVSRF`（GitHub Secrets，从浏览器 Cookie 取），**不是** OAuth token。
 - **失败降级**：HEAD / list / 下单任一异常都不误判"已最新"，照常重新拉取。
 - **下载源覆盖**：`CHROME_WIN_URL` / `CHROME_MAC_URL` / `CHROME_LINUX_URL` 各自可覆盖。
 - **调度**：`task_chrome_upload` 检查 `weekday()==6`，非周日返回 `skipped`；
@@ -82,14 +82,14 @@ flowchart LR
 ```mermaid
 flowchart TD
     S["task_chrome_upload(ctx)"] --> H["HEAD 三平台 URL<br/>取 ETag（随版本变化）"]
-    H --> Q{"xpan list 网盘根目录<br/>有 state 标记？"}
-    Q -->|是| SKIP["up_to_date<br/>整段跳过"]
-    Q -->|否| A1["cloud_dl add_task ×3<br/>source_url = Google 官方 URL"]
+    H --> Q{"逐平台 xpan list<br/>版本目录 {etag}/ 有包？"}
+    Q -->|全有| SKIP["up_to_date<br/>整段跳过"]
+    Q -->|缺平台| A1["cloud_dl add_task<br/>save_path = {平台}/{etag}/"]
     A1 --> A2["百度服务器拉取<br/>rapid_download 秒传优先"]
-    A2 --> W["轮询 list_task<br/>等 3 个任务完成"]
+    A2 --> W["轮询 list_task<br/>等任务完成"]
     W --> CK{"全部成功？"}
-    CK -->|否| ERR["返回 error<br/>不写标记（下次重拉）"]
-    CK -->|是| M["写 state 标记<br/>文件名编码 3 个 ETag"]
+    CK -->|否| ERR["返回 error<br/>下次预检仍缺，自动重拉"]
+    CK -->|是| M["落盘完成<br/>版本目录即状态，无额外标记"]
     SKIP --> R["汇总 {ok, status, stages}"]
     ERR --> R
     M --> R
@@ -97,11 +97,12 @@ flowchart TD
 
 要点：
 - **不经 Runner**：625MB 由百度服务器从 Google 直拉，Runner 只发 API 请求（几 KB）。
-- **ETag 判版本**：官方稳定版 URL 固定，ETag 随版本变化；标记文件名编码三个 ETag，
-  三者都匹配才跳过，任一平台更新就整批重拉。
-- **先成功后写标记**：任一任务失败都不写标记，保证"标记存在 = 三平台都已到位"。
+- **ETag 即版本目录名**：官方稳定版 URL 固定，ETag 随版本变化；`save_path` 传
+  `{平台}/{etag}/`，百度在该目录里创建原名文件。旧版本目录保留，新版本另建，
+  物理隔离——**彻底无 `(1)` 副本，也无需删除/重命名操作**。
+- **逐平台增量**：只拉缺失的平台，已存在的跳过（如只有 mac 更新就只拉 mac）。
 - **失败降级**：HEAD / list / 下单异常一律按"未命中"处理，照常重试，不漏文件。
-- **dry-run**：`--dry-run` 只打印流转，不 HEAD、不下单、不写标记。
+- **dry-run**：`--dry-run` 只打印流转（含各平台版本目录），不 HEAD、不下单。
 - `queues.py` 仍保留在仓库（通用双队列工具），但 chrome 任务已不再使用它。
 
 ## 4. 任务注册机制
@@ -188,5 +189,5 @@ curl "https://margin.olymshop.xyz/trigger?token=<TRIGGER_TOKEN>&dry=1&force=1"
 
 # Actions 里单独真实跑 chrome（验证 BDUSS 等 Secrets）：
 #   broadcast.yml → Run workflow → only=chrome_upload, force=true
-# 日志应见 3 条 "cloud_dl add_task" + 1 条 "已写标记"，约 1 分钟完成。
+# 日志应见 3 条 "cloud_dl add_task → .../{etag}/"（或全命中时 up_to_date），约 1 分钟完成。
 ```
