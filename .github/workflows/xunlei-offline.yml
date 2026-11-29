@@ -74,8 +74,8 @@ jobs:
           url = (os.environ.get("IN_URL") or "").strip()
           if not url:
               print("::error::缺少 url 输入"); sys.exit(2)
-          # Secret 优先；inputs.refresh_token 仅用于一次性测试，不打印其值
-          refresh = os.environ.get("XUNLEI_REFRESH_TOKEN") or (os.environ.get("IN_REFRESH_TOKEN") or "").strip()
+          # 显式输入优先（一次性测试）；无输入时回退 Secret。不打印其值
+          refresh = (os.environ.get("IN_REFRESH_TOKEN") or "").strip() or os.environ.get("XUNLEI_REFRESH_TOKEN") or ""
           if not refresh:
               print("::error::未配置 Secret XUNLEI_REFRESH_TOKEN，也未填 refresh_token 输入"); sys.exit(2)
           os.environ["XUNLEI_REFRESH_TOKEN"] = refresh
