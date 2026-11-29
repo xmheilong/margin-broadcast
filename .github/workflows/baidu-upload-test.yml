@@ -18,10 +18,6 @@ on:
         description: '大文件测试的 MB 数（仅 size_test 开启时生效）'
         type: string
         default: '238'
-      probe_list:
-        description: '只探测 xpan list 接口（只读，不上传；验证 chrome_upload 的状态存储方案）'
-        type: boolean
-        default: false
       method:
         description: '上传方式（大文件必须 chunked）'
         type: choice
@@ -41,38 +37,7 @@ jobs:
       - name: 检出代码
         uses: actions/checkout@v4
 
-      - name: 探测 xpan list 接口（只读）
-        if: ${{ inputs.probe_list }}
-        env:
-          BAIDU_ACCESS_TOKEN: ${{ secrets.BAIDU_ACCESS_TOKEN }}
-          APP_DIR: ${{ inputs.app_dir }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PYEOF'
-          import json, os, sys, urllib.parse, urllib.request
-          token = os.environ.get("BAIDU_ACCESS_TOKEN", "")
-          if not token:
-              print("::error::BAIDU_ACCESS_TOKEN 未配置"); sys.exit(1)
-          path = "/apps/" + os.environ["APP_DIR"] + "/chrome"
-          q = urllib.parse.urlencode({
-              "method": "list", "access_token": token,
-              "dir": path, "order": "name", "start": 0, "limit": 100,
-          })
-          url = "https://pan.baidu.com/rest/2.0/xpan/file?" + q
-          with urllib.request.urlopen(url, timeout=30) as r:
-              data = json.loads(r.read().decode("utf-8"))
-          print("list errno =", data.get("errno"), "| dir =", path)
-          files = data.get("list") or []
-          print("文件数 =", len(files))
-          for f in files[:10]:
-              print("  -", f.get("name"), f.get("size"))
-          if data.get("errno", 0) != 0:
-              print("::error::list 接口返回错误"); sys.exit(1)
-          print("PROBE_LIST_OK")
-          PYEOF
-
       - name: 准备上传文件
-        if: ${{ !inputs.probe_list }}
         id: prep
         env:
           SIZE_TEST: ${{ inputs.size_test }}
@@ -91,7 +56,7 @@ jobs:
           fi
 
       - name: 分片上传（precreate → 逐片 → create）
-        if: ${{ !inputs.probe_list && inputs.method == 'chunked' }}
+        if: ${{ inputs.method == 'chunked' }}
         env:
           BAIDU_ACCESS_TOKEN: ${{ secrets.BAIDU_ACCESS_TOKEN }}
           APP_DIR: ${{ inputs.app_dir }}
@@ -103,7 +68,7 @@ jobs:
           time python3 baidu_upload.py "$LOCAL_FILE" "$REMOTE_PATH" --part-size 4
 
       - name: 单次上传（对照，大文件会 500）
-        if: ${{ !inputs.probe_list && inputs.method == 'direct' }}
+        if: ${{ inputs.method == 'direct' }}
         env:
           BAIDU_ACCESS_TOKEN: ${{ secrets.BAIDU_ACCESS_TOKEN }}
           APP_DIR: ${{ inputs.app_dir }}

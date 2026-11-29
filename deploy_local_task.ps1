@@ -1,9 +1,10 @@
 # MarginBroadcastBackup - register the local fallback trigger (nightly.py)
-# Purpose: if GitHub Actions cron is delayed/skipped, this task dispatches the
-# same workflow at 22:30 Beijing time (or runs the pipeline locally as last resort).
-# 22:30 chosen because: (a) exchange margin data for T+1 is published during the
-# day, so by then it is always available; (b) GitHub's schedule delay often pushes
-# its own run to ~22:00, so this slot complements rather than collides with it.
+# Purpose: GitHub's own cron was disabled (unreliable timing, 2026-11-28) and
+# Cloudflare Worker is now the sole scheduled trigger. If the Worker fails,
+# this task dispatches the same workflow at 22:30 Beijing time (or runs the
+# pipeline locally as last resort).
+# 22:30 chosen because: exchange margin data for T+1 is published during the
+# day, so by then it is always available.
 # The check is idempotent - already broadcast means silent exit, so re-running is safe.
 # Run once, as the current user (no admin rights needed).
 

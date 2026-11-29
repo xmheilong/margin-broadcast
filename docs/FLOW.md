@@ -1,0 +1,205 @@
+# 定时任务流程与任务池管理
+
+> 架构：**Cloudflare Worker（唯一触发源）→ GitHub Actions `broadcast.yml` → `runner.py` 任务池**。
+> GitHub 自带 cron 已于 2026-11-28 停用（触发时间不准）。Worker 源码无需为每个任务改动，
+> 新增/卸载任务只动 `runner.py` 的 `TASKS` 注册表。
+
+## 1. 总览流程
+
+```mermaid
+flowchart TD
+    A["Cloudflare Worker cron<br/>45 8 * * *（北京 16:45）"] --> B{"今日已启动过？<br/>查 broadcast.yml 最近 run"}
+    B -->|是| Z["skipped<br/>KV + probe 心跳留痕"]
+    B -->|否| C["workflow_dispatch<br/>broadcast.yml（force / dry）"]
+    C --> D["concurrency 排队<br/>ubuntu-latest Runner"]
+    D --> E["python runner.py"]
+    E --> F["读取 TASKS 注册表<br/>按调度规则筛出今日任务"]
+    F --> G1["task_margin_daily<br/>工作日"]
+    F --> G2["task_download_queue<br/>每周日 · 清单驱动"]
+    G1 --> H1["取数 → 图表/HTML/xlsx → 飞书播报"]
+    G2 --> H2["HEAD 取 3 平台 ETag"]
+    H2 --> H2a{"版本目录 {etag}/<br/>已有安装包？"}
+    H2a -->|全有| H2b["up_to_date<br/>整段跳过"]
+    H2a -->|缺平台| H2c["百度 cloud_dl 离线拉取<br/>save_path={平台}/{etag}/ 不经 Runner"]
+    H2c --> H2d["落盘到版本目录<br/>与旧版本物理隔离，无 (1) 副本"]
+    H1 --> I["执行汇总 JSON<br/>status / feishu_ok"]
+    H2 --> I
+    I --> J{"校验通过？"}
+    J -->|否| K["Actions 标红 + 飞书告警"]
+    J -->|是| L["累积数据 commit 回仓库"]
+```
+
+本机兜底（独立于 Worker，只在 Worker 故障时生效）：
+
+```mermaid
+flowchart LR
+    N["Windows 计划任务<br/>22:30 · MarginBroadcastBackup"] --> N1["nightly.py --check<br/>仓库 CSV 日期 vs 交易所最新日"]
+    N1 -->|已播报| N2["静默退出"]
+    N1 -->|未播报| N3["gh workflow run broadcast.yml"]
+    N3 -->|确认新 run| N4["飞书 webhook 提醒"]
+    N3 -->|未生效| N5["本机跑 margin_daily.py<br/>经 API 回传三份累积数据"]
+```
+
+## 2. 当前任务清单
+
+| 任务名 | 调度 | 实现状态 | 代码位置 |
+|---|---|---|---|
+| `margin_daily` | 工作日（周末走 `no_new_data` 分支，只发提示） | **已实现并注册** | `runner.py` → `margin_daily.py` |
+| `download_queue` | 每周日（非周日自动跳过） | **已实现并注册** | `runner.py` → `download_queue.py` → `baidu_offline.py` |
+| `chrome_upload` | （兼容别名） | **已实现并注册** | 转调 `download_queue` |
+
+### download_queue 实现说明（清单驱动的下载队列）
+
+新增下载任务只需在 `download_queue.py` 顶部 `JOBS` 加一条 dict（key/name/url/filename/remote_dir），
+队列自动做版本隔离、增量预检、下单、轮询；单作业失败不阻断其他。
+当前 JOBS 含 chrome 三平台。通用能力在 `baidu_offline.py`（`sync_job()`）。
+
+### chrome 三平台作业说明（稳定版）
+
+| 平台 | 下载源（官方，URL 始终指向最新稳定版） | 网盘目录 |
+|---|---|---|
+| `win64` | `dl.google.com/dl/chrome/install/googlechromestandaloneenterprise64.msi`（MSI，~175MB） | `/apps/文件上传/chrome/win64/` |
+| `mac` | `dl.google.com/chrome/mac/stable/GGRO/googlechrome.dmg` → 302 到 Universal dmg（~297MB，Intel + Apple Silicon） | `/apps/文件上传/chrome/mac/` |
+| `linux64` | `dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb`（~152MB） | `/apps/文件上传/chrome/linux64/` |
+
+- **零 Runner 中转**（2026-11-28 改造）：旧方案在 Runner 下载 625MB 再分片上传，
+  慢且频繁 write timeout。现在改为百度 `cloud_dl` 离线下载——百度服务器直接
+  从 Google URL 拉取，常命中秒传（`rapid_download=1`），全程不经 Runner。
+- **版本目录隔离**：`HEAD` 三平台 URL 取 ETag → xpan list 查
+  `/apps/文件上传/chrome/{平台}/{etag}/` 里是否已有安装包。缺哪个平台就只拉哪个，
+  全有则 `up_to_date` 整段跳过。`save_path` 传版本目录，百度在里面创建原名文件——
+  **每个版本一个独立目录，永不产生 `(1)` 副本**。
+- **为什么不用 state 标记**：早期方案把 ETag 编码进标记文件名，但删旧文件触发
+  百度风控（`filemanager delete` errno=132）；版本目录隔离无需任何删除/重命名，
+  从源头规避，也省掉 `BAIDU_ACCESS_TOKEN` 依赖。
+- **鉴权**：`cloud_dl` 是网页端接口，用 `BAIDU_BDUSS` / `BAIDU_STOKEN` /
+  `BAIDU_CVSRF`（GitHub Secrets，从浏览器 Cookie 取），**不是** OAuth token。
+- **失败降级**：HEAD / list / 下单任一异常都不误判"已最新"，照常重新拉取。
+- **下载源覆盖**：`CHROME_WIN_URL` / `CHROME_MAC_URL` / `CHROME_LINUX_URL` 各自可覆盖。
+- **调度**：`task_download_queue` 检查 `weekday()==6`，非周日返回 `skipped`；
+  `--force` 或 `--only download_queue` 可强制（旧名 `chrome_upload` 为兼容别名）。
+- **周日触发**：Worker 每天 08:45 UTC 都会 dispatch，任务池内按 weekday 过滤，
+  无需 Worker 改 cron。
+- **未做**：拉取成功后暂不飞书通知（如需可复用 `feishu_app.send_text`）。
+
+## 3. Chrome 离线下载链路（cloud_dl）
+
+队列逐个作业调 `baidu_offline.sync_job()`，不再用 `queues.StageQueues` 下载上传：
+
+```mermaid
+flowchart TD
+    S["task_download_queue(ctx)"] --> H["每个作业 HEAD 源 URL<br/>取 ETag（随版本变化）"]
+    H --> Q{"逐平台 xpan list<br/>版本目录 {etag}/ 有包？"}
+    Q -->|全有| SKIP["up_to_date<br/>整段跳过"]
+    Q -->|缺平台| A1["cloud_dl add_task<br/>save_path = {平台}/{etag}/"]
+    A1 --> A2["百度服务器拉取<br/>rapid_download 秒传优先"]
+    A2 --> W["轮询 list_task<br/>等任务完成"]
+    W --> CK{"全部成功？"}
+    CK -->|否| ERR["返回 error<br/>下次预检仍缺，自动重拉"]
+    CK -->|是| M["落盘完成<br/>版本目录即状态，无额外标记"]
+    SKIP --> R["汇总 {ok, status, stages}"]
+    ERR --> R
+    M --> R
+```
+
+要点：
+- **不经 Runner**：625MB 由百度服务器从 Google 直拉，Runner 只发 API 请求（几 KB）。
+- **ETag 即版本目录名**：官方稳定版 URL 固定，ETag 随版本变化；`save_path` 传
+  `{平台}/{etag}/`，百度在该目录里创建原名文件。旧版本目录保留，新版本另建，
+  物理隔离——**彻底无 `(1)` 副本，也无需删除/重命名操作**。
+- **逐平台增量**：只拉缺失的平台，已存在的跳过（如只有 mac 更新就只拉 mac）。
+- **失败降级**：HEAD / list / 下单异常一律按"未命中"处理，照常重试，不漏文件。
+- **dry-run**：`--dry-run` 只打印流转（含各平台版本目录），不 HEAD、不下单。
+- `queues.py` 仍保留在仓库（通用双队列工具），但 chrome 任务已不再使用它。
+
+## 4. 任务注册机制
+
+```mermaid
+classDiagram
+    class runner {
+        +TASKS: list~tuple~
+        +register(name) decorator
+        +main(argv) int
+    }
+    class TaskContext {
+        +dry_run: bool
+        +force: bool
+        +rebuild: bool
+    }
+    class task_margin_daily {
+        +call(ctx) dict
+    }
+    class task_download_queue {
+        +call(ctx) dict
+    }
+    class task_chrome_upload {
+        +call(ctx) dict
+    }
+    runner "1" o-- "*" TASKS
+    TASKS --> task_margin_daily : 已注册
+    TASKS --> task_download_queue : 已注册
+    TASKS --> task_chrome_upload : 兼容别名
+    TaskContext --> task_margin_daily : ctx
+    TaskContext --> task_download_queue : ctx
+```
+
+约定：
+- 装饰器 `@register("名字")` 把函数按注册顺序追加进 `TASKS`。
+- 任务函数签名 `fn(ctx) -> dict`；返回值进汇总 JSON 的 `tasks` 数组。
+- 抛异常被捕获，**不阻断后续任务**；顶层 `status` 为 `error` 时 Actions 标红。
+- 依赖**在函数内部 import**：`margin_daily` 顶层 import astock→numpy/pandas，
+  顶层加载会让 `--list` 和其他任务因缺依赖一起挂掉。
+
+## 5. 添加任务
+
+```mermaid
+flowchart LR
+    A["写任务函数<br/>fn(ctx) -> dict"] --> B["加装饰器<br/>@register('name')"]
+    B --> C["函数内声明调度规则<br/>如 weekday()==6"]
+    C --> D["python runner.py --list<br/>确认已注册"]
+    D --> E["python runner.py --only name --dry-run<br/>单任务冒烟"]
+    E --> F["提交代码<br/>触发链路无需改动"]
+```
+
+模板：
+
+```python
+@register("my_task")
+def task_my_task(ctx):
+    if not ctx.get("force") and datetime.datetime.now().weekday() != 0:
+        return {"ok": True, "status": "skipped", "message": "非周一，跳过"}
+    from my_module import do_work    # 依赖延迟 import，别拖垮整个池子
+    return do_work(ctx)
+```
+
+注意：Worker 和 `broadcast.yml` 透传 `force` / `dry` / `only` 三个通用开关，
+任务特有参数走 `ctx` 的扩展字段或环境变量（GitHub Secrets）。
+
+## 6. 卸载 / 停用任务
+
+```mermaid
+flowchart LR
+    A["删除 @register 注册行<br/>或整段函数"] --> B["清理专属 workflow / secrets<br/>（如有）"]
+    B --> C["python runner.py --list<br/>确认已不在池中"]
+    C --> D["提交代码"]
+```
+
+- **临时停用**：保留函数、注释掉 `@register` 一行即可，随时恢复。
+- **彻底卸载**：删函数 + 删专属 workflow + 清理 `README.md` 的 Secrets/结构条目。
+- 卸载后 Worker 无需改动：它只 dispatch 工作流，不关心池里有几个任务。
+
+## 7. 验证入口
+
+```bash
+python runner.py --list                          # 零依赖列出任务
+python queues.py                                 # 双队列自检（通用工具，chrome 已不用）
+python download_queue.py --dry-run              # 下载队列冒烟（零凭据，显示各作业版本目录）
+python chrome_upload.py --dry-run                # [兼容层] 同上
+python runner.py --only margin_daily --dry-run   # 单任务（需业务依赖）
+python runner.py --only download_queue --dry-run # 强制绕过周日门禁 + dry-run
+curl "https://margin.olymshop.xyz/trigger?token=<TRIGGER_TOKEN>&dry=1&force=1"
+
+# Actions 里单独真实跑 chrome（验证 BDUSS 等 Secrets）：
+#   broadcast.yml → Run workflow → only=download_queue, force=true
+# 日志应见 3 条 "cloud_dl add_task → .../{etag}/"（或全命中时 up_to_date），约 1 分钟完成。
+```

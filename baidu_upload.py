@@ -52,7 +52,7 @@ def api_post_json(url, token, payload, retries=2, timeout=30):
     raise RuntimeError(f"API {url} 网络失败（重试 {retries} 次）: {last}")
 
 
-def upload_part(token, remote_path, uploadid, partseq, chunk, retries=2, timeout=30):
+def upload_part(token, remote_path, uploadid, partseq, chunk, retries=4, timeout=120):
     params = urllib.parse.urlencode({
         "method": "upload",
         "access_token": token,
@@ -88,8 +88,8 @@ def main():
     ap.add_argument("local_file")
     ap.add_argument("remote_path")
     ap.add_argument("--part-size", type=int, default=4, help="每片 MB，默认 4（百度标准）")
-    ap.add_argument("--timeout", type=int, default=30, help="单次 HTTP 超时秒数，默认 30")
-    ap.add_argument("--retries", type=int, default=2, help="失败重试次数，默认 2")
+    ap.add_argument("--timeout", type=int, default=120, help="单次 HTTP 超时秒数，默认 120")
+    ap.add_argument("--retries", type=int, default=4, help="失败重试次数，默认 4")
     args = ap.parse_args()
 
     token = os.environ.get("BAIDU_ACCESS_TOKEN", "")

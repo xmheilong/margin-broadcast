@@ -1,0 +1,114 @@
+name: 迅雷离线下载（手动单次）
+
+# 把源 URL 交给迅雷服务器，由它直连拉取到网盘：Runner 不下行、不上传。
+# 只依赖仓库根的 xunlei_offline.py（纯标准库）；与 runner.py / download_queue.py 解耦。
+#
+# 注意：链头 refresh_token 是轮换式的，无状态 Runner 无法回写新链头，
+# 因此本 workflow 只适合手动单次触发，不要加 schedule 长期定时跑；
+# 长期无人值守请放在有持久盘的 WSL / 常驻主机，由 download_queue 执行。
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: '源 URL（迅雷服务器直连拉取）'
+        required: true
+        type: string
+      filename:
+        description: '保存文件名（留空则按 URL 末段推断）'
+        required: false
+        type: string
+        default: ''
+      remote_dir:
+        description: '网盘目标目录（留空使用默认目录）'
+        required: false
+        type: string
+        default: '/apps/文件上传/chrome/xunlei'
+      refresh_token:
+        description: '一次性测试用链头（留空则用 Secret；不要长期依赖此输入）'
+        required: false
+        type: string
+        default: ''
+      user_id:
+        description: '迅雷 user_id（默认 745398246）'
+        required: false
+        type: string
+        default: '745398246'
+      wait:
+        description: '等待离线任务完成后返回'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 提交离线任务
+        env:
+          IN_URL: ${{ inputs.url }}
+          IN_FILENAME: ${{ inputs.filename }}
+          IN_REMOTE_DIR: ${{ inputs.remote_dir }}
+          IN_REFRESH_TOKEN: ${{ inputs.refresh_token }}
+          IN_USER_ID: ${{ inputs.user_id }}
+          IN_WAIT: ${{ inputs.wait }}
+          XUNLEI_REFRESH_TOKEN: ${{ secrets.XUNLEI_REFRESH_TOKEN }}
+          XUNLEI_USER_ID: ${{ secrets.XUNLEI_USER_ID }}
+        run: |
+          python - <<'PY'
+          import json, os, sys, urllib.parse
+          import xunlei_offline as X
+
+          url = (os.environ.get("IN_URL") or "").strip()
+          if not url:
+              print("::error::缺少 url 输入"); sys.exit(2)
+          # Secret 优先；inputs.refresh_token 仅用于一次性测试，不打印其值
+          refresh = os.environ.get("XUNLEI_REFRESH_TOKEN") or (os.environ.get("IN_REFRESH_TOKEN") or "").strip()
+          if not refresh:
+              print("::error::未配置 Secret XUNLEI_REFRESH_TOKEN，也未填 refresh_token 输入"); sys.exit(2)
+          os.environ["XUNLEI_REFRESH_TOKEN"] = refresh
+          if not os.environ.get("XUNLEI_USER_ID"):
+              os.environ["XUNLEI_USER_ID"] = (os.environ.get("IN_USER_ID") or "").strip()
+          if not os.environ.get("XUNLEI_USER_ID"):
+              print("::error::未配置 XUNLEI_USER_ID"); sys.exit(2)
+
+          filename = (os.environ.get("IN_FILENAME") or "").strip()
+          if not filename:
+              filename = os.path.basename(urllib.parse.urlparse(url).path) or "offline.bin"
+          remote_dir = (os.environ.get("IN_REMOTE_DIR") or "").strip() or "/apps/文件上传/chrome/xunlei"
+          do_wait = (os.environ.get("IN_WAIT") or "true").lower() == "true"
+
+          out = {"url": url, "filename": filename, "remote_dir": remote_dir}
+          try:
+              etag = X.http_head_etag(url, log_prefix="ci")
+              vdir = X.version_dir(remote_dir, etag)
+              sess = X._session()
+              out["auth"] = "ok"
+              out["version_dir"] = vdir
+              parent_id = X.ensure_remote_dir(vdir, sess)
+              task = X.offline_add(url, parent_id, filename, sess)
+              out["task_id"] = task.get("id")
+              print(json.dumps(out, ensure_ascii=False, indent=2), flush=True)
+              if not out["task_id"]:
+                  print("::error::未返回 task_id"); sys.exit(1)
+              if do_wait:
+                  ok, why = X.offline_wait([out["task_id"]], sess,
+                                           timeout=1500, log_prefix="ci")
+                  out["wait"] = {"ok": ok, "message": why}
+                  print(json.dumps(out, ensure_ascii=False, indent=2), flush=True)
+                  sys.exit(0 if ok else 1)
+          except Exception as e:
+              print("::error::" + repr(e)[:400]); sys.exit(1)
+          PY
