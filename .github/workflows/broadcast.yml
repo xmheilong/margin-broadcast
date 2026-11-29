@@ -18,6 +18,14 @@ on:
         description: '只执行指定任务（留空=全部；如 chrome_upload 用于单独测试）'
         type: string
         default: ''
+      xunlei_access_token:
+        description: '测试用：临时迅雷 Bearer token（留空走 Secret；CI 无持久盘，用它避免链头轮换丢失）'
+        type: string
+        default: ''
+      xunlei_refresh_token:
+        description: '测试用：临时迅雷链头（留空走 Secret）'
+        type: string
+        default: ''
 
 # 同一时间只允许一个任务池在跑（Worker 触发与本机兜底可能同时 dispatch，
 # 后到者排队而非并发；第二个跑起来时数据已入库，走 no_new_data 分支）
@@ -64,8 +72,8 @@ jobs:
           BAIDU_STOKEN: ${{ secrets.BAIDU_STOKEN }}
           BAIDU_CVSRF: ${{ secrets.BAIDU_CVSRF }}
           # 双网盘并行：迅雷作业与百度作业一起跑（chrome_upload / download_queue）
-          XUNLEI_REFRESH_TOKEN: ${{ secrets.XUNLEI_REFRESH_TOKEN }}
-          XUNLEI_ACCESS_TOKEN: ${{ secrets.XUNLEI_ACCESS_TOKEN }}
+          XUNLEI_REFRESH_TOKEN: ${{ inputs.xunlei_refresh_token || secrets.XUNLEI_REFRESH_TOKEN }}
+          XUNLEI_ACCESS_TOKEN: ${{ inputs.xunlei_access_token || secrets.XUNLEI_ACCESS_TOKEN }}
           XUNLEI_USER_ID: ${{ secrets.XUNLEI_USER_ID }}
           XUNLEI_DEVICE_ID: ${{ secrets.XUNLEI_DEVICE_ID }}
           # 干净检出环境下图表产物必然缺失，关闭"产物缺失自愈"，
