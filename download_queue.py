@@ -9,7 +9,8 @@
     - baidu：baidu_offline.sync_job（cloud_dl）
     - xunlei：xunlei_offline.sync_job（api-pan.xunlei.com UPLOAD_TYPE_URL）
 
-迅雷作业默认关闭（enabled=False），设置 XUNLEI_TEST_URL 后启用；
+Chrome 三平台在百度、迅雷两个独立网盘并行同步：每个平台各两条作业，
+分别写入自己网盘的 /apps/文件上传/chrome/{平台}/{etag}/；单作业失败不阻断其他。
 链头 refresh_token 刷新后由 xunlei_offline 自动原子回写 .env.local。
 
 调度：周日统一跑全部；--force 强制全量重拉并绕过周日门禁；
@@ -29,45 +30,64 @@ DRIVERS = {
 }
 
 REMOTE_BASE = os.environ.get("CHROME_REMOTE_BASE", "/apps/文件上传/chrome")
+CHROME_WIN_URL = os.environ.get("CHROME_WIN_URL",
+    "https://dl.google.com/dl/chrome/install/googlechromestandaloneenterprise64.msi")
+CHROME_MAC_URL = os.environ.get("CHROME_MAC_URL",
+    "https://dl.google.com/chrome/mac/stable/GGRO/googlechrome.dmg")
+CHROME_LINUX_URL = os.environ.get("CHROME_LINUX_URL",
+    "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb")
 
 # ---------------------------------------------------------------------------
-# 下载作业清单 —— 新增任务只加一条 dict
+# 下载作业清单 —— 新增任务只加一条 dict；driver 默认 baidu，可选 xunlei
 # ---------------------------------------------------------------------------
 JOBS = [
+    # --- 百度网盘（cloud_dl 离线下载）---
     {
         "key": "chrome_win64",
-        "name": "Chrome Win64 MSI",
-        "url": os.environ.get("CHROME_WIN_URL",
-            "https://dl.google.com/dl/chrome/install/googlechromestandaloneenterprise64.msi"),
+        "name": "Chrome Win64 MSI [百度]",
+        "url": CHROME_WIN_URL,
         "filename": "googlechromestandaloneenterprise64.msi",
         "remote_dir": "{}/win64".format(REMOTE_BASE),
     },
     {
         "key": "chrome_mac",
-        "name": "Chrome macOS Universal dmg",
-        "url": os.environ.get("CHROME_MAC_URL",
-            "https://dl.google.com/chrome/mac/stable/GGRO/googlechrome.dmg"),
+        "name": "Chrome macOS Universal dmg [百度]",
+        "url": CHROME_MAC_URL,
         "filename": "googlechrome.dmg",
         "remote_dir": "{}/mac".format(REMOTE_BASE),
     },
     {
         "key": "chrome_linux64",
-        "name": "Chrome Linux64 deb",
-        "url": os.environ.get("CHROME_LINUX_URL",
-            "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb"),
+        "name": "Chrome Linux64 deb [百度]",
+        "url": CHROME_LINUX_URL,
         "filename": "google-chrome-stable_current_amd64.deb",
         "remote_dir": "{}/linux64".format(REMOTE_BASE),
     },
-    # 迅雷离线下载：把任意源 URL 交给迅雷服务器直连拉到网盘。
-    # 默认关闭；设置 XUNLEI_TEST_URL 后周日/--only/--force 时一并执行。
+    # --- 迅雷云盘（URL 离线传）---
+    # 与百度并行：两个独立网盘，路径结构相同，互不覆盖；单作业失败不阻断其他。
     {
-        "key": "xunlei_offline",
-        "name": "迅雷离线下载（XUNLEI_TEST_URL）",
-        "url": os.environ.get("XUNLEI_TEST_URL", ""),
-        "filename": os.environ.get("XUNLEI_TEST_FILENAME", "offline.bin"),
-        "remote_dir": os.environ.get("XUNLEI_TEST_REMOTE_DIR", "{}/xunlei".format(REMOTE_BASE)),
+        "key": "chrome_win64_xunlei",
+        "name": "Chrome Win64 MSI [迅雷]",
+        "url": CHROME_WIN_URL,
+        "filename": "googlechromestandaloneenterprise64.msi",
+        "remote_dir": "{}/win64".format(REMOTE_BASE),
         "driver": "xunlei",
-        "enabled": bool(os.environ.get("XUNLEI_TEST_URL")),
+    },
+    {
+        "key": "chrome_mac_xunlei",
+        "name": "Chrome macOS Universal dmg [迅雷]",
+        "url": CHROME_MAC_URL,
+        "filename": "googlechrome.dmg",
+        "remote_dir": "{}/mac".format(REMOTE_BASE),
+        "driver": "xunlei",
+    },
+    {
+        "key": "chrome_linux64_xunlei",
+        "name": "Chrome Linux64 deb [迅雷]",
+        "url": CHROME_LINUX_URL,
+        "filename": "google-chrome-stable_current_amd64.deb",
+        "remote_dir": "{}/linux64".format(REMOTE_BASE),
+        "driver": "xunlei",
     },
     # 新增下载任务示例（照上面格式加一条即可）：
     # driver 可选："baidu"（默认，cloud_dl）/ "xunlei"（URL 离线传）
@@ -133,7 +153,7 @@ def run(ctx):
 
 if __name__ == "__main__":
     import argparse
-    ap = argparse.ArgumentParser(description="百度离线下载队列（每周日，清单驱动）")
+    ap = argparse.ArgumentParser(description="网盘离线下载队列（每周日，清单驱动，百度+迅雷并行）")
     ap.add_argument("--dry-run", action="store_true", help="只打印流转，不下单")
     ap.add_argument("--force", action="store_true", help="强制全量重拉（绕过周日门禁）")
     args = ap.parse_args()

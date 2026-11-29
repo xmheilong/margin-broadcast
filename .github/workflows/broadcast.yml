@@ -63,6 +63,11 @@ jobs:
           BAIDU_BDUSS: ${{ secrets.BAIDU_BDUSS }}
           BAIDU_STOKEN: ${{ secrets.BAIDU_STOKEN }}
           BAIDU_CVSRF: ${{ secrets.BAIDU_CVSRF }}
+          # 双网盘并行：迅雷作业与百度作业一起跑（chrome_upload / download_queue）
+          XUNLEI_REFRESH_TOKEN: ${{ secrets.XUNLEI_REFRESH_TOKEN }}
+          XUNLEI_ACCESS_TOKEN: ${{ secrets.XUNLEI_ACCESS_TOKEN }}
+          XUNLEI_USER_ID: ${{ secrets.XUNLEI_USER_ID }}
+          XUNLEI_DEVICE_ID: ${{ secrets.XUNLEI_DEVICE_ID }}
           # 干净检出环境下图表产物必然缺失，关闭"产物缺失自愈"，
           # 否则周末/节假日会强制重播上一交易日数据（改为走 no_new_data 提示）
           MARGIN_DISABLE_HEAL: "1"

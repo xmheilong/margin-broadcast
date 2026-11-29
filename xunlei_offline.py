@@ -17,6 +17,7 @@
     GET  /files            ?parent_id=...&filters=...  （列目录）
     POST /files            {"kind":"drive#folder","name":...,"parent_id":...,"space":...}
     GET  /tasks            ?type=offline&limit=10000&page_token=...&space=...
+    PATCH /files/{id}/trash           （移入回收站，可恢复）
     phase: PHASE_TYPE_PENDING/RUNNING/COMPLETE/ERROR
 
 环境变量（GitHub Secrets 注入 / 本地 .env.local）：
@@ -399,6 +400,31 @@ def ensure_remote_dir(remote_path, sess, timeout=60):
         if not parent:
             raise RuntimeError("无法创建/定位目录: {}".format(part))
     return parent
+
+
+def find_remote_dir(remote_path, sess, timeout=60):
+    """沿 '/a/b/c' 逐级查目录 ID；任一级不存在返回 ''。"""
+    parent = ""
+    for part in [p for p in remote_path.split("/") if p]:
+        found = ""
+        for f in list_dir(parent, sess, timeout):
+            if f["name"] == part and f["kind"] == FOLDER:
+                found = f["id"]
+                break
+        if not found:
+            return ""
+        parent = found
+    return parent
+
+
+def trash_remote_dir(remote_path, sess, timeout=60):
+    """把远端目录移入回收站（可恢复）；目录不存在返回 False。"""
+    dir_id = find_remote_dir(remote_path, sess, timeout)
+    if not dir_id:
+        return False
+    _request("PATCH", "{}/{}/trash".format(FILE_API_URL, dir_id), sess,
+             body={}, timeout=timeout)
+    return True
 
 
 def offline_add(source_url, parent_id, filename, sess, timeout=60):

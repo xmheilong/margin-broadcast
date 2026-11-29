@@ -20,7 +20,7 @@ flowchart TD
     G2 --> H2["HEAD 取 3 平台 ETag"]
     H2 --> H2a{"版本目录 {etag}/<br/>已有安装包？"}
     H2a -->|全有| H2b["up_to_date<br/>整段跳过"]
-    H2a -->|缺平台| H2c["百度 cloud_dl 离线拉取<br/>save_path={平台}/{etag}/ 不经 Runner"]
+    H2a -->|缺平台| H2c["百度 cloud_dl / 迅雷 UPLOAD_TYPE_URL<br/>各自写 {平台}/{etag}/ 不经 Runner"]
     H2c --> H2d["落盘到版本目录<br/>与旧版本物理隔离，无 (1) 副本"]
     H1 --> I["执行汇总 JSON<br/>status / feishu_ok"]
     H2 --> I
@@ -45,14 +45,19 @@ flowchart LR
 | 任务名 | 调度 | 实现状态 | 代码位置 |
 |---|---|---|---|
 | `margin_daily` | 工作日（周末走 `no_new_data` 分支，只发提示） | **已实现并注册** | `runner.py` → `margin_daily.py` |
-| `download_queue` | 每周日（非周日自动跳过） | **已实现并注册** | `runner.py` → `download_queue.py` → `baidu_offline.py` |
+| `download_queue` | 每周日（非周日自动跳过） | **已实现并注册** | `runner.py` → `download_queue.py` → `baidu_offline.py` / `xunlei_offline.py` |
 | `chrome_upload` | （兼容别名） | **已实现并注册** | 转调 `download_queue` |
 
 ### download_queue 实现说明（清单驱动的下载队列）
 
-新增下载任务只需在 `download_queue.py` 顶部 `JOBS` 加一条 dict（key/name/url/filename/remote_dir），
-队列自动做版本隔离、增量预检、下单、轮询；单作业失败不阻断其他。
-当前 JOBS 含 chrome 三平台。通用能力在 `baidu_offline.py`（`sync_job()`）。
+新增下载任务只需在 `download_queue.py` 顶部 `JOBS` 加一条 dict（key/name/url/filename/remote_dir，
+可选 `driver`：默认 `baidu`，填 `xunlei` 走迅雷），队列自动做版本隔离、增量预检、下单、轮询；
+单作业失败不阻断其他。
+
+当前 JOBS 含 6 条：chrome 三平台 × 两个网盘（百度 / 迅雷并行）。百度云盘与迅雷云盘是
+**两个独立网盘**，各自维护同一路径结构 `/apps/文件上传/chrome/{平台}/{etag}/`，互不覆盖。
+通用能力分别在 `baidu_offline.py` 与 `xunlei_offline.py`（同签名 `sync_job()`）。
+2026-11-29 已实测迅雷三平台真实落盘并幂等复查 `up_to_date`。
 
 ### chrome 三平台作业说明（稳定版）
 
@@ -82,18 +87,23 @@ flowchart LR
   无需 Worker 改 cron。
 - **未做**：拉取成功后暂不飞书通知（如需可复用 `feishu_app.send_text`）。
 
-## 3. Chrome 离线下载链路（cloud_dl）
+## 3. Chrome 离线下载链路（百度 cloud_dl / 迅雷 URL 离线）
 
-队列逐个作业调 `baidu_offline.sync_job()`，不再用 `queues.StageQueues` 下载上传：
+队列逐个作业按 `driver` 调 `baidu_offline.sync_job()` 或 `xunlei_offline.sync_job()`，
+不再用 `queues.StageQueues` 下载上传：
 
 ```mermaid
 flowchart TD
     S["task_download_queue(ctx)"] --> H["每个作业 HEAD 源 URL<br/>取 ETag（随版本变化）"]
-    H --> Q{"逐平台 xpan list<br/>版本目录 {etag}/ 有包？"}
-    Q -->|全有| SKIP["up_to_date<br/>整段跳过"]
-    Q -->|缺平台| A1["cloud_dl add_task<br/>save_path = {平台}/{etag}/"]
-    A1 --> A2["百度服务器拉取<br/>rapid_download 秒传优先"]
-    A2 --> W["轮询 list_task<br/>等任务完成"]
+    H --> Q{"逐作业列版本目录 {etag}/<br/>有包？"}
+    Q -->|有| SKIP["up_to_date<br/>跳过该作业"]
+    Q -->|缺| A1{"driver？"}
+    A1 -->|baidu| B1["cloud_dl add_task<br/>save_path = {平台}/{etag}/"]
+    A1 -->|xunlei| X1["POST /files UPLOAD_TYPE_URL<br/>parent_id = {平台}/{etag}/ 目录 ID"]
+    B1 --> B2["百度服务器拉取<br/>rapid_download 秒传优先"]
+    X1 --> X2["迅雷服务器拉取<br/>URL 直连离线"]
+    B2 --> W["轮询各自任务状态<br/>百度 list_task / 迅雷 tasks?type=offline"]
+    X2 --> W
     W --> CK{"全部成功？"}
     CK -->|否| ERR["返回 error<br/>下次预检仍缺，自动重拉"]
     CK -->|是| M["落盘完成<br/>版本目录即状态，无额外标记"]
@@ -103,13 +113,16 @@ flowchart TD
 ```
 
 要点：
-- **不经 Runner**：625MB 由百度服务器从 Google 直拉，Runner 只发 API 请求（几 KB）。
-- **ETag 即版本目录名**：官方稳定版 URL 固定，ETag 随版本变化；`save_path` 传
-  `{平台}/{etag}/`，百度在该目录里创建原名文件。旧版本目录保留，新版本另建，
-  物理隔离——**彻底无 `(1)` 副本，也无需删除/重命名操作**。
-- **逐平台增量**：只拉缺失的平台，已存在的跳过（如只有 mac 更新就只拉 mac）。
+- **不经 Runner**：625MB 由网盘服务器从 Google 直拉，Runner 只发 API 请求（几 KB）。
+- **ETag 即版本目录名**：官方稳定版 URL 固定，ETag 随版本变化；两个驱动都在
+  `{平台}/{etag}/` 里创建原名文件。旧版本目录保留，新版本另建，物理隔离——
+  **彻底无 `(1)` 副本，也无需删除/重命名操作**。
+- **双网盘并行**：同一平台各有百度、迅雷一条作业；一个失败不影响另一个，也互不覆盖。
+- **逐作业增量**：只拉缺失的作业，已存在的跳过（如只有 mac 更新就只拉两条 mac 作业）。
 - **失败降级**：HEAD / list / 下单异常一律按"未命中"处理，照常重试，不漏文件。
-- **dry-run**：`--dry-run` 只打印流转（含各平台版本目录），不 HEAD、不下单。
+- **dry-run**：`--dry-run` 会 HEAD 源 URL 取 ETag 并打印各作业版本目录，但**不下单**。
+- **迅雷链头**：refresh_token 轮换式，刷新后由代码原子回写 `.env.local`；
+  无状态 CI 不能长期定时跑，只留手动 workflow。当前账号会员 500 次/天。
 - `queues.py` 仍保留在仓库（通用双队列工具），但 chrome 任务已不再使用它。
 
 ## 4. 任务注册机制
@@ -193,13 +206,16 @@ flowchart LR
 ```bash
 python runner.py --list                          # 零依赖列出任务
 python queues.py                                 # 双队列自检（通用工具，chrome 已不用）
-python download_queue.py --dry-run              # 下载队列冒烟（零凭据，显示各作业版本目录）
+python download_queue.py --dry-run              # 下载队列冒烟（零凭据，显示 6 条作业版本目录）
 python chrome_upload.py --dry-run                # [兼容层] 同上
+python xunlei_offline.py --url <源URL> --filename <文件名> \
+  --remote-dir /apps/文件上传/chrome/win64 --key smoke --dry-run  # 迅雷单作业冒烟
 python runner.py --only margin_daily --dry-run   # 单任务（需业务依赖）
 python runner.py --only download_queue --dry-run # 强制绕过周日门禁 + dry-run
 curl "https://margin.olymshop.xyz/trigger?token=<TRIGGER_TOKEN>&dry=1&force=1"
 
 # Actions 里单独真实跑 chrome（验证 BDUSS 等 Secrets）：
 #   broadcast.yml → Run workflow → only=download_queue, force=true
-# 日志应见 3 条 "cloud_dl add_task → .../{etag}/"（或全命中时 up_to_date），约 1 分钟完成。
+# 日志应见 3 条 "cloud_dl add_task → .../{etag}/"，迅雷链路因链头无法在 CI 回写，
+# 长期验证请在本机/WSL 跑 download_queue；2026-11-29 已实测三平台真实落盘。
 ```

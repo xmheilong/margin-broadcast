@@ -118,19 +118,27 @@ Workers 免费版单次调用 **CPU 上限 10ms**，Python 运行时（Pyodide/W
 ```
 
 队列自动做：`HEAD` 取 ETag → 按 ETag 建版本目录（永不产生 `(1)` 副本）→
-增量预检（已同步就跳过）→ 百度 `cloud_dl` 下单 → 轮询完成。单作业失败不阻断其他。
+增量预检（已同步就跳过）→ 按 `driver` 走百度 `cloud_dl` 或迅雷 URL 离线 → 轮询完成。
+单作业失败不阻断其他。
 
 周日统一跑全部作业；`--force` 强制全量重拉；`--only download_queue` 单独跑。
 旧名 `chrome_upload` 是兼容别名，仍可 `only=chrome_upload` 调用。
 设计文档见 [`docs/plans/2026-11-28-download-queue-design.md`](docs/plans/2026-11-28-download-queue-design.md)。
 
-### 迅雷离线传（与百度并列）
+### 迅雷离线传（与百度并行）
 
 `download_queue.py` 的 JOBS 支持 `driver` 字段：不填默认走百度 `cloud_dl`，
 填 `"xunlei"` 则走 `xunlei_offline.py` 的 URL 离线传
 （`POST api-pan.xunlei.com/drive/v1/files` + `UPLOAD_TYPE_URL`）：
 让迅雷服务器直连源 URL 拉取，不经 Runner 下载/上传。骨架与百度完全一致：
 HEAD ETag → 版本目录隔离 → 增量预检 → 下单 → 轮询 `phase`。
+
+**Chrome 三平台双网盘并行**：百度云盘、迅雷云盘是两个独立网盘，各自维护同一路径结构
+`/apps/文件上传/chrome/{win64,mac,linux64}/{etag}/`。JOBS 里每个平台有两条作业
+（`chrome_win64` / `chrome_win64_xunlei` 等），互不覆盖，单作业失败不阻断其他。
+2026-11-29 已实测三平台全部落盘并幂等复查 `up_to_date`。
+
+新增 xunlei 作业只需照现有条目加一条 dict 并写 `"driver": "xunlei"`：
 
 ```python
 {
@@ -146,10 +154,17 @@ HEAD ETag → 版本目录隔离 → 增量预检 → 下单 → 轮询 `phase`�
 单作业独立冒烟（无需改队列）：
 
 ```bash
-python xunlei_offline.py --url https://www.baidu.com/favicon.ico \
-  --filename favicon.ico --remote-dir /margin-broadcast/xunlei-test --dry-run
-python xunlei_offline.py --url https://www.baidu.com/favicon.ico \
-  --filename favicon.ico --remote-dir /margin-broadcast/xunlei-test --force
+python xunlei_offline.py --url https://dl.google.com/dl/chrome/install/googlechromestandaloneenterprise64.msi \
+  --filename googlechromestandaloneenterprise64.msi --remote-dir /apps/文件上传/chrome/win64 --key smoke
+# --force 强制重拉；--dry-run 只算版本目录（不下单）
+```
+
+清理测试目录（移入回收站，可恢复）：
+
+```python
+import xunlei_offline as X
+sess = X._session()
+X.trash_remote_dir("/apps/文件上传/chrome/xunlei", sess)
 ```
 
 凭据从 `.env.local` 或 GitHub Secrets 读取（见上表）。采用 **Android 客户端体系**
@@ -159,10 +174,12 @@ python xunlei_offline.py --url https://www.baidu.com/favicon.ico \
 长期无人值守的关键在 `XUNLEI_REFRESH_TOKEN`（链头）：
 - refresh_token 是轮换式的：刷新一次后旧链头即被服务端标记，只有数分钟宽限窗口。
 - 代码在刷新成功后**立即把新链头原子回写 `.env.local`**并同步进程环境变量，下次运行自动接力；长期定时跑必须放在有持久盘的 WSL / 常驻主机。
+- 本地刷新后 GitHub Secret 会变旧，需手动从 `.env.local` 同步新链头（手动 workflow 也支持 `refresh_token` 输入临时覆盖）。
 - 干净检出的 GitHub Actions 无处落盘，只能手动单次触发：
   `.github/workflows/xunlei-offline.yml`（配 Secrets `XUNLEI_REFRESH_TOKEN`、`XUNLEI_USER_ID`），**不要加 schedule**。
 - 链头仅在改密 / 服务端吊销 / 长期未使用后失效；此时报清晰中文错误，需在 Windows 侧重新引导一次取新链头，写入 `.env.local` / Secret。
 - `user_id` 固定 `745398246`，`device_id` 默认 `c24ecadc44c643637d127fb847dbe36d`（Android 常量）。
+- 离线任务配额：实测免费版 3 次/天，当前账号为会员 **500 次/天**。
 
 ## 任务池：新增任务
 
@@ -230,18 +247,19 @@ python nightly.py --dry      # dispatch 时带 dry-run（不推飞书）
 | `BAIDU_STOKEN` | 百度 `STOKEN` cookie（离线下载鉴权，必需） | 否（chrome 任务必填） |
 | `BAIDU_CVSRF` | 百度 `csrfToken`（即 `bdstoken`，离线下单必需） | 否（chrome 任务必填） |
 | `BAIDU_ACCESS_TOKEN` | 百度 OAuth token（仅 `baidu-upload-test.yml` 用；chrome 任务不需要） | 否 |
-| `XUNLEI_REFRESH_TOKEN` | 迅雷链头 refresh_token（`a1.` 开头，从 Windows 迅雷进程内存 `python xunlei_token_extract.py --json` 提取；轮换式，消费一次即失效需重取） | 否（xunlei 作业二选一） |
+| `XUNLEI_REFRESH_TOKEN` | 迅雷链头 refresh_token（`a1.` 开头，从 Windows 迅雷进程内存 `python xunlei_token_extract.py --json` 提取；轮换式，刷新后代码自动回写 `.env.local`，GitHub Secret 需手动同步） | 否（xunlei 作业二选一） |
 | `XUNLEI_ACCESS_TOKEN` | 迅雷 `Bearer` token（有 refresh_token 时可不填；过期代码用 refresh 自动续） | 否（xunlei 作业二选一） |
 | `XUNLEI_USER_ID` | 迅雷账号 user_id（Android 体系 captcha 签名需要） | 否（xunlei 作业必填） |
 | `XUNLEI_DEVICE_ID` | Android 设备 ID，默认 `c24ecadc44c643637d127fb847dbe36d` | 否（有默认） |
 | `XUNLEI_CAPTCHA_TOKEN` | 无需配置——代码用 Android 10 轮 MD5 自动申请 | 否 |
 
-> **chrome 任务改为百度离线下载 + 版本目录隔离**（2026-11-28）：不再由 Runner
-> 下载 625MB 再分片上传。`HEAD` 取三平台 ETag → 检查网盘版本目录
+> **chrome 任务改为网盘离线下载 + 版本目录隔离**（2026-11-28 百度 / 2026-11-29 迅雷）：
+> 不再由 Runner 下载 625MB 再分片上传。`HEAD` 取三平台 ETag → 检查各自网盘版本目录
 > `/apps/文件上传/chrome/{win64,mac,linux64}/{etag}/` 是否已有安装包 → 只拉缺失平台，
-> 调百度 `cloud_dl` 让百度服务器直连 Google 官方 URL（常秒传），**全程不经 Runner**。
+> 分别调百度 `cloud_dl` 与迅雷 `UPLOAD_TYPE_URL` 让网盘服务器直连 Google 官方 URL，
+> **全程不经 Runner**。百度与迅雷是两个独立网盘，各自写自己网盘的同一路径结构。
 > ETag 作版本目录名，每个版本一个独立目录，**永不产生 `(1)` 重复副本**；
-> 下次运行预检命中即整段跳过。可选环境变量：`CHROME_WIN_URL` / `CHROME_MAC_URL` /
+> 下次运行预检命中即跳过。可选环境变量：`CHROME_WIN_URL` / `CHROME_MAC_URL` /
 > `CHROME_LINUX_URL`（覆盖下载源）、`CHROME_REMOTE_BASE`（默认 `/apps/文件上传/chrome`）。
 > BDUSS/STOKEN 从浏览器登录 pan.baidu.com 后 F12 取，是长期登录凭据，请妥善保管。
 > 详见 [`docs/FLOW.md`](docs/FLOW.md)。
@@ -291,6 +309,19 @@ python margin_daily.py --backfill  # 独立回填交易所历史（慢任务，�
   每次运行重建；Actions 会作为 artifact 保留 30 天。
 - 两融数据为交易所 **T+1 发布**，16:45 跑的是前一交易日数据（设计如此）。
 - 周末/节假日 cron 照跑，脚本走 `no_new_data` 分支，只发一条提示。
+
+## 经验教训（2026-11-29 迅雷离线传接入）
+
+**流程**：
+1. **本地测试通过后才能提交推送到 GitHub 测试**。本地与 GitHub 是两个环境，分开判断、分开汇报，不混为一谈。
+2. 遇到账号/套餐/配额这类外部事实（如迅雷 `task_create_count_limit`），**直接问，不要猜、不要反复试**——本次实测：免费 3 次/天，会员 500 次/天。
+3. 接入现成代码前，先与「已验证可用的版本」逐项 diff。本次靠对比 `xunlei_wsl_offline.py` 才发现原库缺「刷新后立即回写链头」这个必挂缺陷。
+
+**技术**：
+- 轮换式凭据（`refresh_token`）刷新后必须立即原子落盘，否则下次运行必失败；无状态 CI 只能手动单次跑，不要加 `schedule`。
+- workflow 里手动输入的优先级要显式控制，避免被旧 Secret 覆盖；测试时不要把凭据打印到日志。
+- GitHub runner 网络会抖动（首次 HTTPS 握手超时、重试成功），单次网络失败不等于代码问题。
+- 凭据文件（`.env.local` / `credentials.env`）只留在本地、不入库，CI 一律走 Secret，见 `.gitignore` 的 `.env.*` 规则。
 
 ## 常见问题
 
