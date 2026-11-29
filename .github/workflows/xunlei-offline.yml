@@ -3,9 +3,8 @@ name: 迅雷离线下载（手动单次）
 # 把源 URL 交给迅雷服务器，由它直连拉取到网盘：Runner 不下行、不上传。
 # 只依赖仓库根的 xunlei_offline.py（纯标准库）；与 runner.py / download_queue.py 解耦。
 #
-# 注意：链头 refresh_token 是轮换式的，无状态 Runner 无法回写新链头，
-# 因此本 workflow 只适合手动单次触发，不要加 schedule 长期定时跑；
-# 长期无人值守请放在有持久盘的 WSL / 常驻主机，由 download_queue 执行。
+# 链头 refresh_token 是轮换式的：本 workflow 刷新后把新链头写回 GitHub
+# Secret XUNLEI_REFRESH_TOKEN（需 GH_SECRETS_PAT），下次运行自动接力。
 
 on:
   workflow_dispatch:
@@ -25,7 +24,7 @@ on:
         type: string
         default: '/apps/文件上传/chrome/xunlei'
       refresh_token:
-        description: '一次性测试用链头（留空则用 Secret；不要长期依赖此输入）'
+        description: '一次性引导/恢复用链头（留空用 Secret；本次新链头会自动写回 Secret）'
         required: false
         type: string
         default: ''
@@ -67,6 +66,8 @@ jobs:
           XUNLEI_REFRESH_TOKEN: ${{ secrets.XUNLEI_REFRESH_TOKEN }}
           XUNLEI_USER_ID: ${{ secrets.XUNLEI_USER_ID }}
         run: |
+          # 预建空 .env.local，让刷新后的新链头落盘供下一步写回 Secret
+          : > .env.local
           python - <<'PY'
           import json, os, sys, urllib.parse
           import xunlei_offline as X
@@ -111,4 +112,22 @@ jobs:
                   sys.exit(0 if ok else 1)
           except Exception as e:
               print("::error::" + repr(e)[:400]); sys.exit(1)
+
+      - name: 回写迅雷新链头到 Secret（跨 run 自接力）
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GH_SECRETS_PAT }}
+          REPO: ${{ github.repository }}
+        run: |
+          NEW_RT=$(grep '^XUNLEI_REFRESH_TOKEN=' .env.local 2>/dev/null | head -1 | cut -d= -f2-)
+          if [ -z "$NEW_RT" ]; then
+            echo "本次无链头刷新，跳过回写"
+            exit 0
+          fi
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::未配置 GH_SECRETS_PAT，新链头未回写，下次 run 可能失败"
+            exit 0
+          fi
+          printf '%s' "$NEW_RT" | gh secret set XUNLEI_REFRESH_TOKEN --repo "$REPO"
+          echo "新链头已回写 GitHub Secret XUNLEI_REFRESH_TOKEN"
           PY

@@ -173,11 +173,15 @@ X.trash_remote_dir("/apps/文件上传/chrome/xunlei", sess)
 
 长期无人值守的关键在 `XUNLEI_REFRESH_TOKEN`（链头）：
 - refresh_token 是轮换式的：刷新一次后旧链头即被服务端标记，只有数分钟宽限窗口。
-- 代码在刷新成功后**立即把新链头原子回写 `.env.local`**并同步进程环境变量，下次运行自动接力；长期定时跑必须放在有持久盘的 WSL / 常驻主机。
-- 本地刷新后 GitHub Secret 会变旧，需手动从 `.env.local` 同步新链头（手动 workflow 也支持 `refresh_token` 输入临时覆盖）。
-- 干净检出的 GitHub Actions 无处落盘，只能手动单次触发：
-  `.github/workflows/xunlei-offline.yml`（配 Secrets `XUNLEI_REFRESH_TOKEN`、`XUNLEI_USER_ID`），**不要加 schedule**。
-- 链头仅在改密 / 服务端吊销 / 长期未使用后失效；此时报清晰中文错误，需在 Windows 侧重新引导一次取新链头，写入 `.env.local` / Secret。
+- 代码在刷新成功后**立即把新链头原子回写 `.env.local`**并同步进程环境变量。
+- **GitHub Actions 自接力**：`broadcast.yml` 运行前预建空 `.env.local`，运行后新增一步读取
+  里面的新链头，用 `gh secret set` 写回 Secret `XUNLEI_REFRESH_TOKEN`（需要 `GH_SECRETS_PAT`），
+  下次 run 自动用新链头——链头全程在 GitHub 内轮换，**不依赖本机**。
+- `xunlei-offline.yml` 手动 workflow 同样具备回写能力，可作为一次性引导/恢复入口；
+  也支持 `refresh_token` 输入临时覆盖，运行后新链头仍会写回 Secret。
+- 链头仅在改密 / 服务端吊销 / 长期未使用后失效；此时报清晰中文错误，
+  开发机上用 `xunlei_token_extract.py` 做一次性引导取新链头，
+  通过 `refresh_token` 输入或在仓库 Settings 更新 Secret 即可。
 - `user_id` 固定 `745398246`，`device_id` 默认 `c24ecadc44c643637d127fb847dbe36d`（Android 常量）。
 - 离线任务配额：实测免费版 3 次/天，当前账号为会员 **500 次/天**。
 
@@ -252,6 +256,7 @@ python nightly.py --dry      # dispatch 时带 dry-run（不推飞书）
 | `XUNLEI_USER_ID` | 迅雷账号 user_id（Android 体系 captcha 签名需要） | 否（xunlei 作业必填） |
 | `XUNLEI_DEVICE_ID` | Android 设备 ID，默认 `c24ecadc44c643637d127fb847dbe36d` | 否（有默认） |
 | `XUNLEI_CAPTCHA_TOKEN` | 无需配置——代码用 Android 10 轮 MD5 自动申请 | 否 |
+| `GH_SECRETS_PAT` | 能写本仓库 Secrets 的 PAT（fine-grained 勾 Administration: read&write，或 classic 勾 `repo`）；CI 用它把轮换后的迅雷新链头写回 `XUNLEI_REFRESH_TOKEN` | 是（迅雷作业必填） |
 
 > **chrome 任务改为网盘离线下载 + 版本目录隔离**（2026-11-28 百度 / 2026-11-29 迅雷）：
 > 不再由 Runner 下载 625MB 再分片上传。`HEAD` 取三平台 ETag → 检查各自网盘版本目录
@@ -315,10 +320,10 @@ python margin_daily.py --backfill  # 独立回填交易所历史（慢任务，�
 **流程**：
 1. **本地测试通过后才能提交推送到 GitHub 测试**。本地与 GitHub 是两个环境，分开判断、分开汇报，不混为一谈。
 2. 遇到账号/套餐/配额这类外部事实（如迅雷 `task_create_count_limit`），**直接问，不要猜、不要反复试**——本次实测：免费 3 次/天，会员 500 次/天。
-3. 接入现成代码前，先与「已验证可用的版本」逐项 diff。本次靠对比 `xunlei_wsl_offline.py` 才发现原库缺「刷新后立即回写链头」这个必挂缺陷。
+3. 接入现成代码前，先与「已验证可用的版本」逐项 diff。本次靠对比早期离线脚本才发现原库缺「刷新后立即回写链头」这个必挂缺陷。
 
 **技术**：
-- 轮换式凭据（`refresh_token`）刷新后必须立即原子落盘，否则下次运行必失败；无状态 CI 只能手动单次跑，不要加 `schedule`。
+- 轮换式凭据（`refresh_token`）刷新后必须立即落盘，否则下次运行必失败；CI 通过 `GH_SECRETS_PAT` 把新链头写回 GitHub Secret，实现跨 run 自接力（无需本机常驻）。
 - workflow 里手动输入的优先级要显式控制，避免被旧 Secret 覆盖；测试时不要把凭据打印到日志。
 - GitHub runner 网络会抖动（首次 HTTPS 握手超时、重试成功），单次网络失败不等于代码问题。
 - 凭据文件（`.env.local` / `credentials.env`）只留在本地、不入库，CI 一律走 Secret，见 `.gitignore` 的 `.env.*` 规则。

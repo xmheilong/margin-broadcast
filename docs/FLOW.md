@@ -122,7 +122,8 @@ flowchart TD
 - **失败降级**：HEAD / list / 下单异常一律按"未命中"处理，照常重试，不漏文件。
 - **dry-run**：`--dry-run` 会 HEAD 源 URL 取 ETag 并打印各作业版本目录，但**不下单**。
 - **迅雷链头**：refresh_token 轮换式，刷新后由代码原子回写 `.env.local`；
-  无状态 CI 不能长期定时跑，只留手动 workflow。当前账号会员 500 次/天。
+  CI 再把新链头写回 GitHub Secret（需 `GH_SECRETS_PAT`），下次 run 自动接力。
+  当前账号会员 500 次/天。
 - `queues.py` 仍保留在仓库（通用双队列工具），但 chrome 任务已不再使用它。
 
 ## 4. 任务注册机制
@@ -216,6 +217,6 @@ curl "https://margin.olymshop.xyz/trigger?token=<TRIGGER_TOKEN>&dry=1&force=1"
 
 # Actions 里单独真实跑 chrome（验证 BDUSS 等 Secrets）：
 #   broadcast.yml → Run workflow → only=download_queue, force=true
-# 日志应见 3 条 "cloud_dl add_task → .../{etag}/"，迅雷链路因链头无法在 CI 回写，
-# 长期验证请在本机/WSL 跑 download_queue；2026-11-29 已实测三平台真实落盘。
+# 日志应见 3 条 "cloud_dl add_task → .../{etag}/"，迅雷作业刷新后新链头会自动
+# 写回 Secret；2026-11-29 已实测三平台双网盘真实落盘 + 重复触发幂等。
 ```

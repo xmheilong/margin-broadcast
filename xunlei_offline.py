@@ -34,8 +34,8 @@
     - 链头刷新一次即被服务端标记（再刷报 `has been refresh at ...`），
       仅有一个短宽限窗口内可重试；**每次刷新后必须回写响应里的新链头**。
       本模块在 refresh_access_token 内原子回写 .env.local（有文件时）并同步
-      更新进程环境变量；无状态 CI 没有该文件，只能手动触发单次任务，
-      长期定时跑应放在有持久盘的 WSL / 常驻主机
+      更新进程环境变量；CI 由 broadcast.yml 在刷新后把新链头写回 GitHub
+      Secret XUNLEI_REFRESH_TOKEN，下次 run 自动接力，不依赖本地机器
     - captcha 必须用 Android 体系（网页版签名是服务端动态下发混淆算法，不可本地复现）
     - captcha 与网盘 API 的 client_id / device_id 必须同一套
 
@@ -112,8 +112,9 @@ def persist_refresh_token(new_rt, path=None):
     """把新链头原子回写 .env.local，保留其它行、注释与原有换行风格。
 
     链头是轮换式的：refresh 一次后旧链头即被服务端标记，必须立刻落盘，
-    否则下次运行报 `has been refresh at ...`。无 .env.local 时返回 False
-    （如 GitHub Actions 干净检出），仅更新进程内存。
+    否则下次运行报 `has been refresh at ...`。文件不存在时返回 False（仅更新
+    进程内存）；CI 会预建空 .env.local，让新链头落盘后由 workflow 读回并
+    写回 GitHub Secret，实现跨 run 自接力。
     """
     path = path or os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env.local")
     if not new_rt or not os.path.isfile(path):
@@ -303,7 +304,8 @@ def refresh_access_token(refresh, device, ua, timeout=60, persist=True):
     实测（2026-11-29）：必须不带 client_secret（带了返回 invalid_grant）。
     链头刷新一次即被服务端标记，仅短宽限窗口内可重试；拿到响应里的新
     refresh_token 后必须落盘（.env.local）+ 更新进程环境变量，否则下次
-    运行必报 `has been refresh at ...`。无状态 CI 无 .env.local，只更新内存。
+    运行必报 `has been refresh at ...`。CI 预建空 .env.local，使新链头落盘后
+    由 workflow 读回并写回 GitHub Secret。
     """
     body = {"grant_type": "refresh_token", "client_id": CLIENT_ID, "refresh_token": refresh}
     req = urllib.request.Request(

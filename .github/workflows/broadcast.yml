@@ -18,12 +18,8 @@ on:
         description: '只执行指定任务（留空=全部；如 chrome_upload 用于单独测试）'
         type: string
         default: ''
-      xunlei_access_token:
-        description: '测试用：临时迅雷 Bearer token（留空走 Secret；CI 无持久盘，用它避免链头轮换丢失）'
-        type: string
-        default: ''
       xunlei_refresh_token:
-        description: '测试用：临时迅雷链头（留空走 Secret）'
+        description: '一次性引导/恢复用链头（留空走 Secret；本次刷新后的新链头会自动写回 Secret）'
         type: string
         default: ''
 
@@ -73,7 +69,7 @@ jobs:
           BAIDU_CVSRF: ${{ secrets.BAIDU_CVSRF }}
           # 双网盘并行：迅雷作业与百度作业一起跑（chrome_upload / download_queue）
           XUNLEI_REFRESH_TOKEN: ${{ inputs.xunlei_refresh_token || secrets.XUNLEI_REFRESH_TOKEN }}
-          XUNLEI_ACCESS_TOKEN: ${{ inputs.xunlei_access_token || secrets.XUNLEI_ACCESS_TOKEN }}
+          XUNLEI_ACCESS_TOKEN: ${{ secrets.XUNLEI_ACCESS_TOKEN }}
           XUNLEI_USER_ID: ${{ secrets.XUNLEI_USER_ID }}
           XUNLEI_DEVICE_ID: ${{ secrets.XUNLEI_DEVICE_ID }}
           # 干净检出环境下图表产物必然缺失，关闭"产物缺失自愈"，
@@ -86,6 +82,9 @@ jobs:
           if [ "${{ inputs.dry }}" = "true" ]; then ARGS="$ARGS --dry-run"; fi
           if [ -n "${{ inputs.only }}" ]; then ARGS="$ARGS --only ${{ inputs.only }}"; fi
           echo "运行参数: [${ARGS}]"
+          # 预建空 .env.local：让 xunlei_offline 把刷新后的新链头落盘，
+          # 供下一步写回 Secret（该文件被 .gitignore 排除，不会入库）
+          : > .env.local
           python runner.py $ARGS | tee run_result.json
 
       - name: 校验结果（推送失败则标红任务）
@@ -114,6 +113,25 @@ jobs:
           print("OK")
           PYEOF
 
+      - name: 回写迅雷新链头到 Secret（跨 run 自接力）
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GH_SECRETS_PAT }}
+          REPO: ${{ github.repository }}
+        run: |
+          NEW_RT=$(grep '^XUNLEI_REFRESH_TOKEN=' .env.local 2>/dev/null | head -1 | cut -d= -f2-)
+          if [ -z "$NEW_RT" ]; then
+            echo "本次无链头刷新，跳过回写"
+            exit 0
+          fi
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::未配置 GH_SECRETS_PAT，新链头未回写，下次 run 可能失败"
+            exit 0
+          fi
+          # 经 stdin 传入，避免明文出现在命令行/日志
+          printf '%s' "$NEW_RT" | gh secret set XUNLEI_REFRESH_TOKEN --repo "$REPO"
+          echo "新链头已回写 GitHub Secret XUNLEI_REFRESH_TOKEN"
+
       - name: 上传产物（保留 30 天，便于回溯/调试）
         if: always()
         uses: actions/upload-artifact@v4
@@ -129,6 +147,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: 回写累积数据并推送
+        if: ${{ !cancelled() }}   # 单个下载作业失败也不丢当日累积数据
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
