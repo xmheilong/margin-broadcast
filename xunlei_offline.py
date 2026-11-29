@@ -510,11 +510,23 @@ def sync_job(job, force=False, dry=False):
         return result(False, "error", "目录准备失败: {!r}".format(e), vdir)
 
     if not force:
-        try:
-            names = [f["name"] for f in list_dir(parent_id, sess)]
-        except Exception as e:
-            print("[{}] 预检 list 失败，按缺失处理: {!r}".format(prefix, e), file=sys.stderr)
-            names = []
+        # 预检失败不能盲目下单：网络抖动会造成 (1) 副本。重试后仍失败则报错，
+        # 让下次 run 重新预检。
+        names = None
+        last_err = None
+        for attempt in range(3):
+            try:
+                names = [f["name"] for f in list_dir(parent_id, sess)]
+                break
+            except Exception as e:
+                last_err = e
+                if attempt < 2:
+                    print("[{}] 预检 list 失败，重试 {}/2: {!r}".format(
+                        prefix, attempt + 1, e), file=sys.stderr)
+                    time.sleep(3)
+        if names is None:
+            return result(False, "error",
+                          "预检 list 失败（不盲目下单，避免重复）: {!r}".format(last_err), vdir)
         if job["filename"] in names:
             return result(True, "up_to_date", "版本目录已有 {}".format(job["filename"]), vdir)
 

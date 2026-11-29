@@ -198,12 +198,26 @@ def sync_job(job, force=False, dry=False):
         return result(True, "dry_run", "dry-run 不下单", vdir)
 
     if not force:
-        try:
-            names = xpan_list(vdir)
-        except Exception as e:
-            # list 失败（含目录不存在的 errno=-9）→ 视为缺，照常下单（漏传代价 > 重复代价）
-            print("[{}] 预检 list 失败，按缺失处理: {!r}".format(prefix, e), file=sys.stderr)
-            names = []
+        # 预检失败不能盲目下单：网络抖动会造成 (1) 副本。重试后仍失败则报错，
+        # 让下次 run 重新预检（errno=-9 是目录确实不存在，按缺失处理）。
+        names = None
+        last_err = None
+        for attempt in range(3):
+            try:
+                names = xpan_list(vdir)
+                break
+            except Exception as e:
+                last_err = e
+                if "errno=-9" in str(e):
+                    names = []
+                    break
+                if attempt < 2:
+                    print("[{}] 预检 list 失败，重试 {}/2: {!r}".format(
+                        prefix, attempt + 1, e), file=sys.stderr)
+                    time.sleep(3)
+        if names is None:
+            return result(False, "error",
+                          "预检 list 失败（不盲目下单，避免重复）: {!r}".format(last_err), vdir)
         if job["filename"] in names:
             return result(True, "up_to_date", "版本目录已有 {}".format(job["filename"]), vdir)
 
