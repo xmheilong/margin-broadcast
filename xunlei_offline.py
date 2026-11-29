@@ -186,7 +186,8 @@ def _session():
     uid = os.environ.get("XUNLEI_USER_ID", "")
     refresh = os.environ.get("XUNLEI_REFRESH_TOKEN", "")
     token = os.environ.get("XUNLEI_ACCESS_TOKEN", "")
-    device = os.environ.get("XUNLEI_DEVICE_ID", DEFAULT_DEVICE_ID)
+    # 空字符串 Secret 会让环境变量存在但为空，必须回退默认值（否则 captcha 签名 400）
+    device = os.environ.get("XUNLEI_DEVICE_ID") or DEFAULT_DEVICE_ID
     ua = os.environ.get("XUNLEI_USER_AGENT", DEFAULT_UA)
     if not token:
         if not refresh:
