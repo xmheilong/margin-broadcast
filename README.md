@@ -177,6 +177,10 @@ X.trash_remote_dir("/apps/文件上传/chrome/xunlei", sess)
 - **GitHub Actions 自接力**：`broadcast.yml` 运行前预建空 `.env.local`，运行后新增一步读取
   里面的新链头，用 `gh secret set` 写回 Secret `XUNLEI_REFRESH_TOKEN`（需要 `GH_SECRETS_PAT`），
   下次 run 自动用新链头——链头全程在 GitHub 内轮换，**不依赖本机**。
+- **本机只做开发，不能和 CI 共用链头**：链头轮换式，本机任何一次 `X._session()` 刷新都会
+  让 CI Secret 里的链头作废。本机开发请用独立的 `XUNLEI_ACCESS_TOKEN`（不参与轮换），
+  或只跑 `--dry-run`；CI 独占 `XUNLEI_REFRESH_TOKEN`。若本机误用了同一链头，
+  用 workflow 的 `xunlei_refresh_token` 输入重新引导一次即可。
 - `xunlei-offline.yml` 手动 workflow 同样具备回写能力，可作为一次性引导/恢复入口；
   也支持 `refresh_token` 输入临时覆盖，运行后新链头仍会写回 Secret。
 - 链头仅在改密 / 服务端吊销 / 长期未使用后失效；此时报清晰中文错误，

@@ -118,8 +118,14 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GH_SECRETS_PAT }}
           REPO: ${{ github.repository }}
+          BOOTSTRAP_RT: ${{ inputs.refresh_token }}
         run: |
           NEW_RT=$(grep '^XUNLEI_REFRESH_TOKEN=' .env.local 2>/dev/null | head -1 | cut -d= -f2-)
+          # 一次性引导/恢复：没产生新链头时，把显式输入的链头写进 Secret
+          if [ -z "$NEW_RT" ] && [ -n "$BOOTSTRAP_RT" ]; then
+            NEW_RT="$BOOTSTRAP_RT"
+            echo "使用引导链头写入 Secret"
+          fi
           if [ -z "$NEW_RT" ]; then
             echo "本次无链头刷新，跳过回写"
             exit 0
