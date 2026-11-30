@@ -27,7 +27,6 @@
 """
 import argparse
 import contextlib
-import datetime
 import io
 import json
 import sys
@@ -104,16 +103,14 @@ def task_margin_daily(ctx):
     }
 
 
-# ---------------- 任务：百度离线下载队列（每周日，清单驱动） ----------------
+# ---------------- 任务：网盘离线下载队列（清单驱动，调度在清单内） ----------------
 @register("download_queue")
 def task_download_queue(ctx):
-    """每周日：跑 download_queue.JOBS 里所有下载作业（当前含 chrome 三平台）。
+    """读 netdisk_tasks.json，按每个任务的 schedule 过滤后同步作业。
 
-    新增下载任务只改 JOBS 清单，不改本函数。调度门禁在 download_queue.run 内部。
+    新增下载任务只改 netdisk_tasks.json，不改本函数。
+    调度门禁（weekdays / --force / --only）统一在 download_queue 内部判断。
     """
-    if not ctx.get("force") and not ctx.get("only") and datetime.datetime.now().weekday() != 6:
-        return {"ok": True, "status": "skipped",
-                "message": "非周日，跳过 download_queue（用 --force 或 --only 强制）"}
     try:
         import download_queue
     except Exception as exc:  # noqa: BLE001

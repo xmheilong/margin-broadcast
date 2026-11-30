@@ -1,8 +1,8 @@
 # 定时任务流程与任务池管理
 
 > 架构：**Cloudflare Worker（唯一触发源）→ GitHub Actions `broadcast.yml` → `runner.py` 任务池**。
-> GitHub 自带 cron 已于 2026-11-28 停用（触发时间不准）。Worker 源码无需为每个任务改动，
-> 新增/卸载任务只动 `runner.py` 的 `TASKS` 注册表。
+> GitHub 自带 cron 已于 2026-11-28 停用（触发时间不准）。Worker 源码无需为每个任务改动。
+> 播报类任务改 `runner.py` 的 `TASKS` 注册表；**网盘下载任务改 `netdisk_tasks.json` 清单**。
 
 ## 1. 总览流程
 
@@ -15,12 +15,12 @@ flowchart TD
     D --> E["python runner.py"]
     E --> F["读取 TASKS 注册表<br/>按调度规则筛出今日任务"]
     F --> G1["task_margin_daily<br/>工作日"]
-    F --> G2["task_download_queue<br/>每周日 · 清单驱动"]
+    F --> G2["task_download_queue<br/>读 netdisk_tasks.json · 按 weekdays 调度"]
     G1 --> H1["取数 → 图表/HTML/xlsx → 飞书播报"]
-    G2 --> H2["HEAD 取 3 平台 ETag"]
-    H2 --> H2a{"版本目录 {etag}/<br/>已有安装包？"}
+    G2 --> H2["展开作业：fixed 静态 / github_release 查最新 release"]
+    H2 --> H2a{"版本目录 {平台}/{版本}/<br/>已有安装包？"}
     H2a -->|全有| H2b["up_to_date<br/>整段跳过"]
-    H2a -->|缺平台| H2c["百度 cloud_dl / 迅雷 UPLOAD_TYPE_URL<br/>各自写 {平台}/{etag}/ 不经 Runner"]
+    H2a -->|缺平台| H2c["百度 cloud_dl / 迅雷 UPLOAD_TYPE_URL<br/>各自写 {平台}/{tag或etag}/ 不经 Runner"]
     H2c --> H2d["落盘到版本目录<br/>与旧版本物理隔离，无 (1) 副本"]
     H1 --> I["执行汇总 JSON<br/>status / feishu_ok"]
     H2 --> I
@@ -45,18 +45,24 @@ flowchart LR
 | 任务名 | 调度 | 实现状态 | 代码位置 |
 |---|---|---|---|
 | `margin_daily` | 工作日（周末走 `no_new_data` 分支，只发提示） | **已实现并注册** | `runner.py` → `margin_daily.py` |
-| `download_queue` | 每周日（非周日自动跳过） | **已实现并注册** | `runner.py` → `download_queue.py` → `baidu_offline.py` / `xunlei_offline.py` |
+| `download_queue` | 按清单各任务 `weekdays`（默认周日） | **已实现并注册** | `runner.py` → `download_queue.py` → `netdisk_tasks.json` → `baidu_offline.py` / `xunlei_offline.py` |
 | `chrome_upload` | （兼容别名） | **已实现并注册** | 转调 `download_queue` |
 
 ### download_queue 实现说明（清单驱动的下载队列）
 
-新增下载任务只需在 `download_queue.py` 顶部 `JOBS` 加一条 dict（key/name/url/filename/remote_dir，
-可选 `driver`：默认 `baidu`，填 `xunlei` 走迅雷），队列自动做版本隔离、增量预检、下单、轮询；
-单作业失败不阻断其他。
+唯一真相源是 `netdisk_tasks.json`。`download_queue.py` 读清单 → 按每个任务的
+`schedule.weekdays` 过滤 → 展开作业 → 同步；单作业失败不阻断其他。
 
-当前 JOBS 含 6 条：chrome 三平台 × 两个网盘（百度 / 迅雷并行）。百度云盘与迅雷云盘是
-**两个独立网盘**，各自维护同一路径结构 `/apps/文件上传/chrome/{平台}/{etag}/`，互不覆盖。
-通用能力分别在 `baidu_offline.py` 与 `xunlei_offline.py`（同签名 `sync_job()`）。
+两种任务类型：
+- `fixed`：静态作业写在清单 `jobs` 里（chrome 三平台 × 两网盘共 6 条原样迁入）。
+- `github_release`：运行时查 `GET /repos/{repo}/releases/latest` 取最新 tag + assets，
+  每个 asset 都展开成「文件 × 网盘」作业（不依赖平台映射，子目录名从文件名派生），
+  `browser_download_url` 的 302 会解析成最终直链再传给网盘，版本目录用 tag。
+  当前有 `sheying2013/OpenBrowser`（4 个 asset），`exclude` 可按文件名停推某个。
+
+版本目录：`fixed` 作业用源 URL 的 ETag，`github_release` 用 release tag（如 `v1.0.31`）。
+百度云盘与迅雷云盘是**两个独立网盘**，各自维护同一路径结构，互不覆盖。
+通用能力在 `baidu_offline.py` / `xunlei_offline.py`（同签名 `sync_job()`，支持预置 `version`）。
 2026-11-29 已实测迅雷三平台真实落盘并幂等复查 `up_to_date`。
 
 ### chrome 三平台作业说明（稳定版）
@@ -81,9 +87,10 @@ flowchart LR
   `BAIDU_CVSRF`（GitHub Secrets，从浏览器 Cookie 取），**不是** OAuth token。
 - **失败降级**：HEAD / list / 下单任一异常都不误判"已最新"，照常重新拉取。
 - **下载源覆盖**：`CHROME_WIN_URL` / `CHROME_MAC_URL` / `CHROME_LINUX_URL` 各自可覆盖。
-- **调度**：`task_download_queue` 检查 `weekday()==6`，非周日返回 `skipped`；
-  `--force` 或 `--only download_queue` 可强制（旧名 `chrome_upload` 为兼容别名）。
-- **周日触发**：Worker 每天 08:45 UTC 都会 dispatch，任务池内按 weekday 过滤，
+- **调度**：每个任务在 `netdisk_tasks.json` 里写 `schedule.weekdays`（周日=6），
+  非窗口返回 `skipped`；`--force` 或 `--only download_queue` 可强制
+  （旧名 `chrome_upload` 为兼容别名）。
+- **每天触发**：Worker 每天 08:45 UTC 都会 dispatch，任务池内按清单 weekdays 过滤，
   无需 Worker 改 cron。
 - **未做**：拉取成功后暂不飞书通知（如需可复用 `feishu_app.send_text`）。
 
@@ -94,12 +101,13 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    S["task_download_queue(ctx)"] --> H["每个作业 HEAD 源 URL<br/>取 ETag（随版本变化）"]
-    H --> Q{"逐作业列版本目录 {etag}/<br/>有包？"}
+    S["task_download_queue(ctx)"] --> M["读 netdisk_tasks.json<br/>按 weekdays 筛任务"]
+    M --> H["fixed 作业 HEAD ETag<br/>github_release 查 latest release 取 tag"]
+    H --> Q{"逐作业列版本目录 {平台}/{版本}/<br/>有包？"}
     Q -->|有| SKIP["up_to_date<br/>跳过该作业"]
     Q -->|缺| A1{"driver？"}
-    A1 -->|baidu| B1["cloud_dl add_task<br/>save_path = {平台}/{etag}/"]
-    A1 -->|xunlei| X1["POST /files UPLOAD_TYPE_URL<br/>parent_id = {平台}/{etag}/ 目录 ID"]
+    A1 -->|baidu| B1["cloud_dl add_task<br/>save_path = {平台}/{版本}/"]
+    A1 -->|xunlei| X1["POST /files UPLOAD_TYPE_URL<br/>parent_id = {平台}/{版本}/ 目录 ID"]
     B1 --> B2["百度服务器拉取<br/>rapid_download 秒传优先"]
     X1 --> X2["迅雷服务器拉取<br/>URL 直连离线"]
     B2 --> W["轮询各自任务状态<br/>百度 list_task / 迅雷 tasks?type=offline"]
@@ -114,13 +122,15 @@ flowchart TD
 
 要点：
 - **不经 Runner**：625MB 由网盘服务器从 Google 直拉，Runner 只发 API 请求（几 KB）。
-- **ETag 即版本目录名**：官方稳定版 URL 固定，ETag 随版本变化；两个驱动都在
-  `{平台}/{etag}/` 里创建原名文件。旧版本目录保留，新版本另建，物理隔离——
+- **版本目录即状态**：`fixed` 作业用源 URL 的 ETag（chrome 官方 URL 固定、ETag 随版本变），
+  `github_release` 作业用 release tag（如 `v1.0.31`，一眼可读）。两个驱动都在
+  `{平台}/{版本}/` 里创建原名文件。旧版本目录保留，新版本另建，物理隔离——
   **彻底无 `(1)` 副本，也无需删除/重命名操作**。
 - **双网盘并行**：同一平台各有百度、迅雷一条作业；一个失败不影响另一个，也互不覆盖。
 - **逐作业增量**：只拉缺失的作业，已存在的跳过（如只有 mac 更新就只拉两条 mac 作业）。
 - **失败降级**：HEAD / list / 下单异常一律按"未命中"处理，照常重试，不漏文件。
-- **dry-run**：`--dry-run` 会 HEAD 源 URL 取 ETag 并打印各作业版本目录，但**不下单**。
+- **dry-run**：`--dry-run` 会展开清单（含查 GitHub release）并打印各作业版本目录，
+  但**不下单、不消耗网盘额度**。
 - **迅雷链头**：refresh_token 轮换式，刷新后由代码原子回写 `.env.local`；
   CI 再把新链头写回 GitHub Secret（需 `GH_SECRETS_PAT`），下次 run 自动接力。
   当前账号会员 500 次/天。
@@ -166,6 +176,13 @@ classDiagram
 
 ## 5. 添加任务
 
+**网盘下载任务不改本节代码**，只改 `netdisk_tasks.json`：
+- `fixed`：在 `tasks` 加一条带 `jobs` 的 dict；
+- `github_release`：加一条带 `repo` 的 dict（说「添加 `<URL>`」即走这种，
+  运行时自动发现最新 release + 全部 asset，302 自动解析成直链，同 tag 不重拉）。
+
+下面说的是**播报类任务**（写函数 + 注册）的流程：
+
 ```mermaid
 flowchart LR
     A["写任务函数<br/>fn(ctx) -> dict"] --> B["加装饰器<br/>@register('name')"]
@@ -207,7 +224,7 @@ flowchart LR
 ```bash
 python runner.py --list                          # 零依赖列出任务
 python queues.py                                 # 双队列自检（通用工具，chrome 已不用）
-python download_queue.py --dry-run              # 下载队列冒烟（零凭据，显示 6 条作业版本目录）
+python download_queue.py --dry-run              # 清单冒烟：展开所有作业版本目录（零凭据、不下单）
 python chrome_upload.py --dry-run                # [兼容层] 同上
 python xunlei_offline.py --url <源URL> --filename <文件名> \
   --remote-dir /apps/文件上传/chrome/win64 --key smoke --dry-run  # 迅雷单作业冒烟

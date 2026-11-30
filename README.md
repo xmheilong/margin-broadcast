@@ -36,8 +36,10 @@ webhook 文字卡片兜底）。
                      │    │    ├─ 腾讯（A股成交额）              │
                      │    │    ├─ matplotlib 图表               │
                      │    │    └─ 飞书图文推送                   │
-                     │    └─ task_chrome_upload（每周日）        │
-                     │         └─ 百度 cloud_dl 离线拉取        │
+                     │    └─ task_download_queue（清单调度）    │
+                     │         ├─ netdisk_tasks.json 清单驱动   │
+                     │         └─ fixed / github_release        │
+                     │            百度 cloud_dl + 迅雷 URL 离线 │
                      │            （不经 Runner 下载/上传）      │
                      └───────────────┬──────────────────────────┘
                                      ▼
@@ -81,7 +83,8 @@ Workers 免费版单次调用 **CPU 上限 10ms**，Python 运行时（Pyodide/W
 ├── runner.py                # 任务池入口：TASKS 注册表 + 串行执行（Actions 由此启动）
 ├── queues.py                # 通用双队列工具（download → upload 阶段依赖；下载任务已不用）
 ├── margin_daily.py          # 任务实现：取数 + 图表 + 产物 + 飞书推送（被 runner 调用）
-├── download_queue.py        # 下载队列任务：顶部 JOBS 清单 + 周日调度（新增下载只加一条 dict）
+├── download_queue.py        # 下载队列任务：读 netdisk_tasks.json 清单，按任务调度展开作业
+├── netdisk_tasks.json       # 网盘任务唯一真相源：chrome fixed + github_release 任务
 ├── baidu_offline.py         # 百度离线下载通用库（鉴权/ETag/版本目录/下单/轮询/sync_job）
 ├── chrome_upload.py         # [兼容层] 转调 download_queue，保留旧调用方式
 ├── feishu_app.py            # 飞书自建应用通道（图文消息）
@@ -105,51 +108,99 @@ Workers 免费版单次调用 **CPU 上限 10ms**，Python 运行时（Pyodide/W
 
 ## 新增下载任务（清单驱动）
 
-下载类任务统一由 `download_queue.py` 管理，**新增下载只需在文件顶部 `JOBS` 清单加一条 dict**：
+所有网盘任务集中在 **`netdisk_tasks.json`**（唯一真相源）。`download_queue.py` 只读清单执行：
+读清单 → 按任务 `schedule.weekdays` 过滤 → 展开作业 → 同步。新增任务只改这一个文件。
 
-```python
+### 两种任务类型
+
+**`fixed`（静态作业）**——chrome 六条作业原样迁入：
+
+```json
 {
-    "key": "chrome_plugin_x",           # 唯一标识
-    "name": "Chrome 插件 x",            # 显示名
-    "url": "https://.../plugin_x.crx",  # 源 URL
-    "filename": "plugin_x.crx",         # 落盘文件名
-    "remote_dir": "/apps/文件上传/chrome/plugins",  # 网盘子目录
+  "key": "chrome",
+  "type": "fixed",
+  "schedule": { "weekdays": [6] },
+  "jobs": [
+    {
+      "key": "chrome_win64",
+      "name": "Chrome Win64 MSI [百度]",
+      "url": "${CHROME_WIN_URL:-https://...msi}",
+      "filename": "googlechromestandaloneenterprise64.msi",
+      "remote_dir": "${CHROME_REMOTE_BASE:-/apps/文件上传/chrome}/win64",
+      "driver": "baidu"
+    }
+  ]
 }
 ```
 
-队列自动做：`HEAD` 取 ETag → 按 ETag 建版本目录（永不产生 `(1)` 副本）→
-增量预检（已同步就跳过）→ 按 `driver` 走百度 `cloud_dl` 或迅雷 URL 离线 → 轮询完成。
-单作业失败不阻断其他。
+**`github_release`（自动发现）**——说「添加 `<repo URL>`」时只需加一条：
 
-周日统一跑全部作业；`--force` 强制全量重拉；`--only download_queue` 单独跑。
-旧名 `chrome_upload` 是兼容别名，仍可 `only=chrome_upload` 调用。
-设计文档见 [`docs/plans/2026-11-28-download-queue-design.md`](docs/plans/2026-11-28-download-queue-design.md)。
+```json
+{
+  "key": "OpenBrowser",
+  "type": "github_release",
+  "repo": "sheying2013/OpenBrowser",
+  "remote_dir": "/apps/文件上传/OpenBrowser",
+  "schedule": { "weekdays": [6] },
+  "exclude": []
+}
+```
+
+运行时查 `GET /repos/{repo}/releases/latest` 取最新 tag + assets，**每个 asset 都展开**
+成「文件 × 网盘」作业（默认 `baidu` + `xunlei`），不依赖平台映射——release 里有什么
+就传什么（GitHub 自动生成的源码包不在 `assets` 里，天然排除）。子目录名从文件名派生
+（去扩展名，如 `OpenBrowser-Linux-x86_64-with-kernel.tar.gz` → `OpenBrowser-Linux-x86_64-with-kernel`）。
+关键：`url` 会把 `browser_download_url` 的 302 跳转解析成最终直链再传给网盘（百度/迅雷
+离线服务端抓不到 GitHub 的跳转）；新版本 tag、asset、签名每次都变，全程自动无需手工解析。
+要排除某个文件，写进 `exclude`（文件名或子目录名）即可。
+
+### 同版本不更新
+
+版本目录 = `{remote_dir}/{子目录}/{版本}/`（`github_release` 的子目录从文件名派生，`fixed` 用清单里的平台名）：
+- `fixed` 作业版本 = 源 URL 的 ETag（chrome 现状不变）；
+- `github_release` 作业版本 = release tag（如 `v1.0.31`，一眼可读）。
+
+目录里已有同名文件即 `up_to_date` 跳过；某网盘/某平台失败只补缺失那份。
+`exclude: ["macos-x86_64"]` 可随时停推某平台，无需改代码。
+
+### 调度与运行
+
+每个任务独立 `schedule.weekdays`（Python weekday，周日=6）。Cloudflare 仍每天 dispatch
+一次，具体哪个任务今天跑由清单决定。`--force` / `--only download_queue` 绕过门禁。
+`--dry-run` 只展开并打印作业（不下单、不消耗网盘额度）。
+
+- **只登记、不立即推送**：加完清单条目由下次周日定时跑；真要即时验证用现有 `--force`。
+- 新增/卸载任务只改 `netdisk_tasks.json`，`runner.py` / Worker 都不动。
+- `GITHUB_TOKEN`（GitHub 自带，Actions 里可用）用于查 releases；匿名也可，限 60 次/小时。
+- 设计文档见 [`docs/plans/2026-11-28-download-queue-design.md`](docs/plans/2026-11-28-download-queue-design.md)。
 
 ### 迅雷离线传（与百度并行）
 
-`download_queue.py` 的 JOBS 支持 `driver` 字段：不填默认走百度 `cloud_dl`，
+`netdisk_tasks.json` 里的作业支持 `driver` 字段：不填默认走百度 `cloud_dl`，
 填 `"xunlei"` 则走 `xunlei_offline.py` 的 URL 离线传
 （`POST api-pan.xunlei.com/drive/v1/files` + `UPLOAD_TYPE_URL`）：
 让迅雷服务器直连源 URL 拉取，不经 Runner 下载/上传。骨架与百度完全一致：
 HEAD ETag → 版本目录隔离 → 增量预检 → 下单 → 轮询 `phase`。
 
 **Chrome 三平台双网盘并行**：百度云盘、迅雷云盘是两个独立网盘，各自维护同一路径结构
-`/apps/文件上传/chrome/{win64,mac,linux64}/{etag}/`。JOBS 里每个平台有两条作业
+`/apps/文件上传/chrome/{win64,mac,linux64}/{etag}/`。清单里每个平台有两条作业
 （`chrome_win64` / `chrome_win64_xunlei` 等），互不覆盖，单作业失败不阻断其他。
 2026-11-29 已实测三平台全部落盘并幂等复查 `up_to_date`。
 
-新增 xunlei 作业只需照现有条目加一条 dict 并写 `"driver": "xunlei"`：
+`fixed` 任务要加迅雷作业，就在清单里照现有条目加一条 dict 并写 `"driver": "xunlei"`：
 
-```python
+```json
 {
-    "key": "xxx",
-    "name": "xxx",
-    "url": "https://.../file.zip",
-    "filename": "file.zip",
-    "remote_dir": "/apps/文件上传/xxx",
-    "driver": "xunlei",   # 加这一行即走迅雷
+  "key": "xxx",
+  "name": "xxx",
+  "url": "https://.../file.zip",
+  "filename": "file.zip",
+  "remote_dir": "/apps/文件上传/xxx",
+  "driver": "xunlei"
 }
 ```
+
+`github_release` 任务用 `drivers` 字段控制（默认 `["baidu", "xunlei"]` 两盘都推）。
 
 单作业独立冒烟（无需改队列）：
 
@@ -262,14 +313,14 @@ python nightly.py --dry      # dispatch 时带 dry-run（不推飞书）
 | `XUNLEI_CAPTCHA_TOKEN` | 无需配置——代码用 Android 10 轮 MD5 自动申请 | 否 |
 | `GH_SECRETS_PAT` | 能写本仓库 Secrets 的 PAT（fine-grained 勾 Administration: read&write，或 classic 勾 `repo`）；CI 用它把轮换后的迅雷新链头写回 `XUNLEI_REFRESH_TOKEN` | 是（迅雷作业必填） |
 
-> **chrome 任务改为网盘离线下载 + 版本目录隔离**（2026-11-28 百度 / 2026-11-29 迅雷）：
-> 不再由 Runner 下载 625MB 再分片上传。`HEAD` 取三平台 ETag → 检查各自网盘版本目录
-> `/apps/文件上传/chrome/{win64,mac,linux64}/{etag}/` 是否已有安装包 → 只拉缺失平台，
-> 分别调百度 `cloud_dl` 与迅雷 `UPLOAD_TYPE_URL` 让网盘服务器直连 Google 官方 URL，
+> **网盘任务改为清单驱动 + 版本目录隔离**（2026-11-28 百度 / 2026-11-29 迅雷 / 2026-11-30 清单化）：
+> 所有任务在 `netdisk_tasks.json`。chrome 不再由 Runner 下载 625MB 再分片上传：
+> `HEAD` 取三平台 ETag（OpenBrowser 用 release tag）→ 检查各自网盘版本目录是否已有安装包
+> → 只拉缺失平台，分别调百度 `cloud_dl` 与迅雷 `UPLOAD_TYPE_URL` 让网盘服务器直连源 URL，
 > **全程不经 Runner**。百度与迅雷是两个独立网盘，各自写自己网盘的同一路径结构。
-> ETag 作版本目录名，每个版本一个独立目录，**永不产生 `(1)` 重复副本**；
-> 下次运行预检命中即跳过。可选环境变量：`CHROME_WIN_URL` / `CHROME_MAC_URL` /
-> `CHROME_LINUX_URL`（覆盖下载源）、`CHROME_REMOTE_BASE`（默认 `/apps/文件上传/chrome`）。
+> 每个版本一个独立目录，**永不产生 `(1)` 重复副本**；下次运行预检命中即跳过。
+> 可选环境变量：`CHROME_WIN_URL` / `CHROME_MAC_URL` / `CHROME_LINUX_URL`（覆盖下载源）、
+> `CHROME_REMOTE_BASE`（默认 `/apps/文件上传/chrome`）。
 > BDUSS/STOKEN 从浏览器登录 pan.baidu.com 后 F12 取，是长期登录凭据，请妥善保管。
 > 详见 [`docs/FLOW.md`](docs/FLOW.md)。
 
@@ -286,8 +337,9 @@ cp .env.example .env   # 填入四个飞书变量后 source/export
 python runner.py --list            # 列出任务池里的任务（零依赖）
 python runner.py --dry-run         # 任务池入口：跑全部任务但不推送
 python runner.py --force           # 任务池入口：强制完整播报
-python runner.py --only chrome_upload --dry-run  # 单独冒烟 chrome 任务（绕过周日门禁）
-python chrome_upload.py --dry-run  # chrome 任务独立冒烟（零凭据）
+python runner.py --only download_queue --dry-run # 单独冒烟队列（绕过调度门禁）
+python download_queue.py --dry-run  # 清单驱动冒烟：展开所有作业（零凭据、不下单）
+python chrome_upload.py --dry-run   # [兼容层] 同上
 
 # 直接调单任务（绕过任务池，调试用）
 python margin_daily.py --dry-run   # 生成全部产物但不推送（验证取数）

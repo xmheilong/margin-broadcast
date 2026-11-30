@@ -1,25 +1,31 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""下载队列任务（runner.py 注册，每周日执行）。
+"""下载队列任务（runner.py 注册，清单驱动，按任务调度）。
 
-新增下载任务：只在下面的 JOBS 清单里加一条 dict，零业务逻辑代码。
-队列自动做：HEAD ETag → ETag 版本目录隔离 → 增量预检 → 网盘离线下单 → 轮询。
+唯一真相源是 netdisk_tasks.json：读清单 → 调度过滤 → 展开作业 → 逐作业同步。
 
-支持两个并列驱动（按作业的 driver 字段分发，默认 baidu）：
+两种任务类型：
+    - fixed：jobs 静态写在清单里（chrome 三平台 × 两网盘共 6 条）。
+    - github_release：运行时查 GitHub Releases API 取最新 tag + assets，
+      每个 asset 都展开成「文件 × 网盘」作业（子目录名从文件名派生，不依赖平台映射），
+      版本目录用 release tag（如 v1.0.31），同 tag 已有同名文件即 up_to_date。
+
+通用能力：HEAD ETag → 版本目录隔离 → 增量预检 → 网盘离线下单 → 轮询。
+支持两个并列驱动（按作业 driver 字段分发，默认 baidu）：
     - baidu：baidu_offline.sync_job（cloud_dl）
     - xunlei：xunlei_offline.sync_job（api-pan.xunlei.com UPLOAD_TYPE_URL）
 
-Chrome 三平台在百度、迅雷两个独立网盘并行同步：每个平台各两条作业，
-分别写入自己网盘的 /apps/文件上传/chrome/{平台}/{etag}/；单作业失败不阻断其他。
-链头 refresh_token 刷新后由 xunlei_offline 自动原子回写 .env.local。
-
-调度：周日统一跑全部；--force 强制全量重拉并绕过周日门禁；
-      --dry-run 只打印每个作业的目标版本目录（不 HEAD、不下单）。
+调度：每个任务的 schedule.weekdays（Python weekday，周日=6）；--force / --only 绕过。
+     --dry-run 只展开并打印版本目录（不下单）。
+新增任务：只改 netdisk_tasks.json 加一条 dict，不动本文件。
 """
 import datetime
 import json
 import os
+import re
 import sys
+import urllib.error
+import urllib.request
 
 import baidu_offline
 import xunlei_offline
@@ -29,118 +35,246 @@ DRIVERS = {
     "xunlei": xunlei_offline.sync_job,
 }
 
-REMOTE_BASE = os.environ.get("CHROME_REMOTE_BASE", "/apps/文件上传/chrome")
-CHROME_WIN_URL = os.environ.get("CHROME_WIN_URL",
-    "https://dl.google.com/dl/chrome/install/googlechromestandaloneenterprise64.msi")
-CHROME_MAC_URL = os.environ.get("CHROME_MAC_URL",
-    "https://dl.google.com/chrome/mac/stable/GGRO/googlechrome.dmg")
-CHROME_LINUX_URL = os.environ.get("CHROME_LINUX_URL",
-    "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb")
+MANIFEST_PATH = os.environ.get(
+    "NETDISK_TASKS_MANIFEST",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "netdisk_tasks.json"),
+)
+GITHUB_API = "https://api.github.com"
+ENV_PLACEHOLDER = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*):-([^}]*)\}")
+UA = "Mozilla/5.0 (compatible; margin-broadcast/1.0)"
+
 
 # ---------------------------------------------------------------------------
-# 下载作业清单 —— 新增任务只加一条 dict；driver 默认 baidu，可选 xunlei
+# 清单读取 + 环境变量占位符（保留 CHROME_*_URL / CHROME_REMOTE_BASE 覆盖能力）
 # ---------------------------------------------------------------------------
-JOBS = [
-    # --- 百度网盘（cloud_dl 离线下载）---
-    {
-        "key": "chrome_win64",
-        "name": "Chrome Win64 MSI [百度]",
-        "url": CHROME_WIN_URL,
-        "filename": "googlechromestandaloneenterprise64.msi",
-        "remote_dir": "{}/win64".format(REMOTE_BASE),
-    },
-    {
-        "key": "chrome_mac",
-        "name": "Chrome macOS Universal dmg [百度]",
-        "url": CHROME_MAC_URL,
-        "filename": "googlechrome.dmg",
-        "remote_dir": "{}/mac".format(REMOTE_BASE),
-    },
-    {
-        "key": "chrome_linux64",
-        "name": "Chrome Linux64 deb [百度]",
-        "url": CHROME_LINUX_URL,
-        "filename": "google-chrome-stable_current_amd64.deb",
-        "remote_dir": "{}/linux64".format(REMOTE_BASE),
-    },
-    # --- 迅雷云盘（URL 离线传）---
-    # 与百度并行：两个独立网盘，路径结构相同，互不覆盖；单作业失败不阻断其他。
-    {
-        "key": "chrome_win64_xunlei",
-        "name": "Chrome Win64 MSI [迅雷]",
-        "url": CHROME_WIN_URL,
-        "filename": "googlechromestandaloneenterprise64.msi",
-        "remote_dir": "{}/win64".format(REMOTE_BASE),
-        "driver": "xunlei",
-    },
-    {
-        "key": "chrome_mac_xunlei",
-        "name": "Chrome macOS Universal dmg [迅雷]",
-        "url": CHROME_MAC_URL,
-        "filename": "googlechrome.dmg",
-        "remote_dir": "{}/mac".format(REMOTE_BASE),
-        "driver": "xunlei",
-    },
-    {
-        "key": "chrome_linux64_xunlei",
-        "name": "Chrome Linux64 deb [迅雷]",
-        "url": CHROME_LINUX_URL,
-        "filename": "google-chrome-stable_current_amd64.deb",
-        "remote_dir": "{}/linux64".format(REMOTE_BASE),
-        "driver": "xunlei",
-    },
-    # 新增下载任务示例（照上面格式加一条即可）：
-    # driver 可选："baidu"（默认，cloud_dl）/ "xunlei"（URL 离线传）
-    # {
-    #     "key": "chrome_plugin_x",
-    #     "name": "Chrome 插件 x",
-    #     "url": "https://.../plugin_x.crx",
-    #     "filename": "plugin_x.crx",
-    #     "remote_dir": "{}/plugins".format(REMOTE_BASE),
-    # },
-]
+def _resolve_env(value):
+    """递归替换 ${VAR:-default}；环境变量存在（含空串）就用其值，否则用 default。"""
+    if isinstance(value, str):
+        return ENV_PLACEHOLDER.sub(
+            lambda m: os.environ.get(m.group(1), m.group(2)), value)
+    if isinstance(value, list):
+        return [_resolve_env(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _resolve_env(v) for k, v in value.items()}
+    return value
 
 
-def is_sunday():
-    """周日调度判断（本地日期）。"""
-    return datetime.datetime.now().weekday() == 6
+def load_manifest():
+    with open(MANIFEST_PATH, "r", encoding="utf-8") as f:
+        return _resolve_env(json.load(f))
 
 
+def is_scheduled(task, force=False, only=False):
+    """任务级调度门禁：weekdays 命中才跑；--force / --only 全绕过。"""
+    if force or only:
+        return True
+    schedule = task.get("schedule") or {}
+    weekdays = schedule.get("weekdays")
+    if not weekdays:
+        return True
+    return datetime.datetime.now().weekday() in weekdays
+
+
+# ---------------------------------------------------------------------------
+# GitHub Releases 发现
+# ---------------------------------------------------------------------------
+def _github_json(url):
+    """GET GitHub API 返回 JSON；有 GITHUB_TOKEN 就带上（匿名限 60 次/小时）。"""
+    headers = {"User-Agent": UA, "Accept": "application/vnd.github+json"}
+    token = os.environ.get("GITHUB_TOKEN", "")
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def asset_subdir(asset_name):
+    """从 asset 文件名派生子目录名：去掉常见扩展名，保留版本号里的点。
+
+    例：OpenBrowser-Linux-x86_64-with-kernel.tar.gz -> OpenBrowser-Linux-x86_64-with-kernel
+        opencode-desktop-linux-amd64.deb            -> opencode-desktop-linux-amd64
+    去不干净也无妨，只要稳定唯一即可（同 tag 同文件名 → 同目录）。
+    """
+    name = asset_name
+    for ext in (".tar.gz", ".tar.xz", ".tar.bz2", ".tgz", ".zip", ".dmg",
+                ".exe", ".deb", ".rpm", ".msi", ".pkg", ".dmg", ".tar",
+                ".gz", ".xz", ".bz2", ".7z", ".rar", ".bin", ".apk"):
+        if name.lower().endswith(ext):
+            return name[:-len(ext)]
+    return name
+
+
+def resolve_asset_url(url, log_prefix="gh"):
+    """把 GitHub release 的 302 下载地址解析成最终直链。
+
+    browser_download_url 指向 github.com，会 302 到 release-assets.githubusercontent.com
+    的带签名直链；百度/迅雷离线服务端抓不到这层跳转，必须喂最终直链。
+    用 Range: bytes=0-0 + 自定义 NoRedirect handler 只读 Location，不下载文件体。
+
+    代理：urllib 默认读 http_proxy/https_proxy 环境变量。
+      本地设了瓦特代理就走代理；GitHub Actions 不设则直连。代码不硬编码代理地址。
+
+    解析失败时回退原 URL（并告警），不阻断下单。
+    """
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def __init__(self):
+            self.location = None
+
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            self.location = newurl
+            return None  # 不跟随，只记录 Location
+
+    nr = _NoRedirect()
+    opener = urllib.request.build_opener(nr)
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Range": "bytes=0-0"})
+    try:
+        opener.open(req, timeout=60)
+    except urllib.error.HTTPError as exc:
+        # 302 被 NoRedirect 拦下后以 HTTPError 抛出：Location 优先取回调记录的，
+        # 兜底从响应头取（不同 urllib 版本行为可能不同）
+        if not nr.location:
+            nr.location = exc.headers.get("Location") if exc.headers else None
+    except Exception as exc:
+        print("[{}] 解析直链失败，回退原 URL: {!r}".format(log_prefix, exc),
+              file=sys.stderr)
+        return url
+    if nr.location:
+        return nr.location
+    print("[{}] 未取得 302 Location，回退原 URL: {}".format(log_prefix, url),
+          file=sys.stderr)
+    return url
+
+
+def expand_github_release(task, defaults):
+    """查最新 release → 展开「平台 × 网盘」作业。返回 (jobs, error)。"""
+    repo = task["repo"]
+    try:
+        release = _github_json("{}/repos/{}/releases/latest".format(GITHUB_API, repo))
+    except Exception as e:
+        return [], "查询 {} 最新 release 失败: {!r}".format(repo, e)
+
+    tag = release.get("tag_name")
+    if not tag:
+        return [], "{} 最新 release 无 tag_name".format(repo)
+
+    assets = release.get("assets") or []
+    exclude = set(task.get("exclude") or [])
+    drivers = task.get("drivers") or defaults.get("drivers") or ["baidu"]
+    remote_base = task.get("remote_dir") or defaults.get("remote_base", "/apps/文件上传")
+
+    jobs = []
+    skipped = []
+    url_cache = {}  # browser_download_url -> 解析后的直链，同一资产多网盘共用
+    for asset in assets:
+        name = asset.get("name", "")
+        url = asset.get("browser_download_url")
+        if not name or not url:
+            skipped.append("{}（无文件名或下载地址）".format(name))
+            continue
+        subdir = asset_subdir(name)
+        if subdir in exclude or name in exclude:
+            skipped.append("{}（exclude）".format(name))
+            continue
+        # 关键：解析 302 → 直链（百度/迅雷离线服务端抓不到 GitHub 的跳转）
+        if url not in url_cache:
+            url_cache[url] = resolve_asset_url(url, log_prefix=task["key"])
+        url = url_cache[url]
+        for driver in drivers:
+            label = "百度" if driver == "baidu" else "迅雷"
+            jobs.append({
+                "key": "{}_{}_{}".format(task["key"], subdir, driver),
+                "name": "{} {} [{}]".format(task["key"], subdir, label),
+                "url": url,
+                "filename": name,
+                "remote_dir": "{}/{}".format(remote_base.rstrip("/"), subdir),
+                "driver": driver,
+                "version": tag,
+            })
+
+    if skipped:
+        print("[{}] 跳过 assets: {}".format(task["key"], ", ".join(skipped)),
+              file=sys.stderr)
+    return jobs, None
+
+
+def expand_fixed(task):
+    """静态作业原样展开，driver 默认 baidu。"""
+    jobs = []
+    for raw in task.get("jobs") or []:
+        job = dict(raw)
+        job.setdefault("driver", "baidu")
+        jobs.append(job)
+    return jobs, None
+
+
+def expand_tasks(manifest, force=False, only=False):
+    """返回 [(task_key, jobs, error, state), ...]，已按 schedule 过滤。"""
+    defaults = manifest.get("defaults") or {}
+    expanded = []
+    for task in manifest.get("tasks") or []:
+        key = task.get("key", "?")
+        if not is_scheduled(task, force=force, only=only):
+            expanded.append((key, [], None, "skipped"))
+            continue
+        ttype = task.get("type", "fixed")
+        if ttype == "github_release":
+            jobs, err = expand_github_release(task, defaults)
+        elif ttype == "fixed":
+            jobs, err = expand_fixed(task)
+        else:
+            jobs, err = [], "未知任务类型: {}".format(ttype)
+        expanded.append((key, jobs, err, "ok"))
+    return expanded
+
+
+# ---------------------------------------------------------------------------
+# 任务入口
+# ---------------------------------------------------------------------------
 def run(ctx):
-    """任务入口：遍历 JOBS 逐个 sync_job，单作业失败不阻断其他。"""
     dry = ctx.get("dry_run", False)
     force = ctx.get("force", False)
+    only = ctx.get("only")
 
-    # --only（单独指定本任务）视为强制，与 runner 层门禁保持一致
-    if not force and not dry and not ctx.get("only") and not is_sunday():
-        return {"ok": True, "status": "skipped",
-                "message": "非周日，跳过下载队列（--force 或 --only 可强制）",
-                "stages": {"download": []}}
+    manifest = load_manifest()
+    expanded = expand_tasks(manifest, force=force, only=only)
 
     results = []
-    for job in JOBS:
-        if job.get("enabled") is False:
+    for key, jobs, err, state in expanded:
+        if state == "skipped":
+            results.append({"ok": True, "status": "skipped", "task": key,
+                            "key": key, "name": key, "version_dir": "",
+                            "message": "今日不在调度窗口"})
             continue
-        try:
-            driver = job.get("driver", "baidu")
-            sync = DRIVERS.get(driver)
-            if sync is None:
+        if err:
+            results.append({"ok": False, "status": "error", "task": key,
+                            "key": key, "name": key, "version_dir": "",
+                            "message": err})
+            continue
+        for job in jobs:
+            if job.get("enabled") is False:
+                continue
+            try:
+                driver = job.get("driver", "baidu")
+                sync = DRIVERS.get(driver)
+                if sync is None:
+                    r = {"ok": False, "status": "error", "key": job.get("key"),
+                         "name": job.get("name"), "version_dir": "",
+                         "message": "未知 driver: {}".format(driver)}
+                else:
+                    r = sync(job, force=force, dry=dry)
+            except Exception as e:
                 r = {"ok": False, "status": "error", "key": job.get("key"),
-                     "name": job.get("name"), "version_dir": "",
-                     "message": "未知 driver: {}".format(driver)}
-            else:
-                r = sync(job, force=force, dry=dry)
-        except Exception as e:
-            r = {"ok": False, "status": "error", "key": job.get("key"),
-                 "name": job.get("name"), "version_dir": "", "message": repr(e)}
-        results.append(r)
+                     "name": job.get("name"), "version_dir": "", "message": repr(e)}
+            r["task"] = key
+            results.append(r)
 
-    failed = [r for r in results if not r.get("ok")]
+    failed = [r for r in results if not r.get("ok") or r.get("status") == "error"]
     ok = not failed
     if dry:
         status = "ok"
         message = "dry-run: {} 个作业（不下单）".format(len(results))
-    elif ok and all(r.get("status") == "up_to_date" for r in results):
+    elif ok and results and all(r.get("status") in ("up_to_date", "skipped") for r in results):
         status = "up_to_date"
         message = "全部 {} 个作业已是最新版本".format(len(results))
     else:
@@ -153,9 +287,9 @@ def run(ctx):
 
 if __name__ == "__main__":
     import argparse
-    ap = argparse.ArgumentParser(description="网盘离线下载队列（每周日，清单驱动，百度+迅雷并行）")
-    ap.add_argument("--dry-run", action="store_true", help="只打印流转，不下单")
-    ap.add_argument("--force", action="store_true", help="强制全量重拉（绕过周日门禁）")
+    ap = argparse.ArgumentParser(description="网盘离线下载队列（清单驱动，百度+迅雷并行）")
+    ap.add_argument("--dry-run", action="store_true", help="只展开并打印作业版本目录，不下单")
+    ap.add_argument("--force", action="store_true", help="强制全量重拉（绕过调度门禁）")
     args = ap.parse_args()
     res = run({"dry_run": args.dry_run, "force": args.force})
     print(json.dumps(res, ensure_ascii=False, indent=2))

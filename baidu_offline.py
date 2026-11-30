@@ -12,7 +12,8 @@
 
 不负责：作业清单、调度规则、结果汇总格式（这些在 download_queue.py）。
 
-环境变量（GitHub Secrets 注入）：
+凭据读取：GitHub Actions 走环境变量（Secrets 注入）；本地测试从 .env.local 读取
+（与 xunlei_offline 一致，不覆盖已有环境变量）：
     BAIDU_BDUSS   百度网页登录 cookie（必需）
     BAIDU_STOKEN  STOKEN cookie（必需）
     BAIDU_CVSRF   csrfToken / bdstoken（下单必需）
@@ -41,8 +42,23 @@ CHECK_INTERVAL = 15   # 任务状态轮询间隔（秒）
 CHECK_TIMEOUT = 1800  # 等待离线任务完成的最大时间（秒）
 
 
+def load_env_local():
+    """把 .env.local 的 KEY=VALUE 注入进程（本地测试用，不覆盖已有环境变量）。"""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env.local")
+    if not os.path.isfile(path):
+        return
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip())
+
+
 def baidu_cookie():
     """拼 BDUSS Cookie。缺失返回 ''。"""
+    load_env_local()
     bduss = os.environ.get("BAIDU_BDUSS", "")
     if not bduss:
         return ""
@@ -104,9 +120,11 @@ def http_head_etag(url, log_prefix="dl"):
         return ""
 
 
-def version_dir(remote_dir, etag):
-    """版本子目录 {remote_dir}/{etag}/（etag 只留安全字符）。"""
-    safe = "".join(c for c in etag if c.isalnum() or c in "-_") or "na"
+def version_dir(remote_dir, version):
+    """版本子目录 {remote_dir}/{version}/（只留安全字符，支持 v1.0.31 这类带点的 tag）。"""
+    safe = "".join(c for c in version if c.isalnum() or c in "-_.") or "na"
+    if safe in (".", ".."):
+        safe = "na"
     return "{}/{}".format(remote_dir.rstrip("/"), safe)
 
 
@@ -123,6 +141,7 @@ def xpan_list(dir_path):
 
 def cloud_dl_add(source_url, save_dir, log_prefix="dl"):
     """提交离线下载任务。返回 (task_id, save_path)。"""
+    load_env_local()
     csrf = os.environ.get("BAIDU_CVSRF", "")
     data = baidu_post_form(CLOUD_DL_URL,
         {"method": "add_task", "bdstoken": csrf},
@@ -145,7 +164,9 @@ def cloud_dl_wait(task_ids, log_prefix="dl", timeout=CHECK_TIMEOUT):
     百度任务列表里消失视为完成（秒传通常立即消失）；
     status 语义：0/1=等待/下载中，2=完成，-1/4/5=失败。
     """
-    pending = set(task_ids)
+    # task_id 在 cloud_dl_add 里是 int，list_task 里是 str；统一成 str 才能匹配，
+    # 否则 tasks.get(int) 永远 None → 首轮即误判「任务消失=完成」，非秒传源会提前返回。
+    pending = {str(tid) for tid in task_ids}
     deadline = time.time() + timeout
     last_info = {}
     while pending and time.time() < deadline:
@@ -189,10 +210,15 @@ def sync_job(job, force=False, dry=False):
                 "version_dir": vdir, "task_id": tid, "save_path": save_path,
                 "message": message}
 
-    etag = http_head_etag(job["url"], log_prefix=prefix)
-    if not etag:
-        return result(False, "error", "ETag 获取失败", dry and "(dry)" or "")
-    vdir = version_dir(job["remote_dir"], etag)
+    # 作业可预置 version（如 GitHub release tag）直接当版本目录名；否则 HEAD 取 ETag
+    version = job.get("version")
+    if version:
+        vdir = version_dir(job["remote_dir"], version)
+    else:
+        etag = http_head_etag(job["url"], log_prefix=prefix)
+        if not etag:
+            return result(False, "error", "ETag 获取失败", dry and "(dry)" or "")
+        vdir = version_dir(job["remote_dir"], etag)
 
     if dry:
         return result(True, "dry_run", "dry-run 不下单", vdir)

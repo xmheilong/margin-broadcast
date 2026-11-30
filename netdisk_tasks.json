@@ -1,0 +1,71 @@
+{
+  "defaults": {
+    "drivers": ["baidu", "xunlei"],
+    "remote_base": "/apps/文件上传"
+  },
+  "tasks": [
+    {
+      "key": "chrome",
+      "type": "fixed",
+      "schedule": { "weekdays": [6] },
+      "jobs": [
+        {
+          "key": "chrome_win64",
+          "name": "Chrome Win64 MSI [百度]",
+          "url": "${CHROME_WIN_URL:-https://dl.google.com/dl/chrome/install/googlechromestandaloneenterprise64.msi}",
+          "filename": "googlechromestandaloneenterprise64.msi",
+          "remote_dir": "${CHROME_REMOTE_BASE:-/apps/文件上传/chrome}/win64",
+          "driver": "baidu"
+        },
+        {
+          "key": "chrome_mac",
+          "name": "Chrome macOS Universal dmg [百度]",
+          "url": "${CHROME_MAC_URL:-https://dl.google.com/chrome/mac/stable/GGRO/googlechrome.dmg}",
+          "filename": "googlechrome.dmg",
+          "remote_dir": "${CHROME_REMOTE_BASE:-/apps/文件上传/chrome}/mac",
+          "driver": "baidu"
+        },
+        {
+          "key": "chrome_linux64",
+          "name": "Chrome Linux64 deb [百度]",
+          "url": "${CHROME_LINUX_URL:-https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb}",
+          "filename": "google-chrome-stable_current_amd64.deb",
+          "remote_dir": "${CHROME_REMOTE_BASE:-/apps/文件上传/chrome}/linux64",
+          "driver": "baidu"
+        },
+        {
+          "key": "chrome_win64_xunlei",
+          "name": "Chrome Win64 MSI [迅雷]",
+          "url": "${CHROME_WIN_URL:-https://dl.google.com/dl/chrome/install/googlechromestandaloneenterprise64.msi}",
+          "filename": "googlechromestandaloneenterprise64.msi",
+          "remote_dir": "${CHROME_REMOTE_BASE:-/apps/文件上传/chrome}/win64",
+          "driver": "xunlei"
+        },
+        {
+          "key": "chrome_mac_xunlei",
+          "name": "Chrome macOS Universal dmg [迅雷]",
+          "url": "${CHROME_MAC_URL:-https://dl.google.com/chrome/mac/stable/GGRO/googlechrome.dmg}",
+          "filename": "googlechrome.dmg",
+          "remote_dir": "${CHROME_REMOTE_BASE:-/apps/文件上传/chrome}/mac",
+          "driver": "xunlei"
+        },
+        {
+          "key": "chrome_linux64_xunlei",
+          "name": "Chrome Linux64 deb [迅雷]",
+          "url": "${CHROME_LINUX_URL:-https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb}",
+          "filename": "google-chrome-stable_current_amd64.deb",
+          "remote_dir": "${CHROME_REMOTE_BASE:-/apps/文件上传/chrome}/linux64",
+          "driver": "xunlei"
+        }
+      ]
+    },
+    {
+      "key": "OpenBrowser",
+      "type": "github_release",
+      "repo": "sheying2013/OpenBrowser",
+      "remote_dir": "/apps/文件上传/OpenBrowser",
+      "schedule": { "weekdays": [6] },
+      "exclude": []
+    }
+  ]
+}

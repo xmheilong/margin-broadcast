@@ -355,9 +355,11 @@ def http_head_etag(url, log_prefix="xunlei"):
         return ""
 
 
-def version_dir(remote_dir, etag):
-    """版本子目录 {remote_dir}/{etag}/（与百度同规则）。"""
-    safe = "".join(c for c in etag if c.isalnum() or c in "-_") or "na"
+def version_dir(remote_dir, version):
+    """版本子目录 {remote_dir}/{version}/（与百度同规则，支持带点的 tag）。"""
+    safe = "".join(c for c in version if c.isalnum() or c in "-_.") or "na"
+    if safe in (".", ".."):
+        safe = "na"
     return "{}/{}".format(remote_dir.rstrip("/"), safe)
 
 
@@ -495,10 +497,15 @@ def sync_job(job, force=False, dry=False):
                 "version_dir": vdir, "task_id": tid, "save_path": save_path,
                 "message": message}
 
-    etag = http_head_etag(job["url"], log_prefix=prefix)
-    if not etag:
-        return result(False, "error", "ETag 获取失败")
-    vdir = version_dir(job["remote_dir"], etag)
+    # 作业可预置 version（如 GitHub release tag）直接当版本目录名；否则 HEAD 取 ETag
+    version = job.get("version")
+    if version:
+        vdir = version_dir(job["remote_dir"], version)
+    else:
+        etag = http_head_etag(job["url"], log_prefix=prefix)
+        if not etag:
+            return result(False, "error", "ETag 获取失败")
+        vdir = version_dir(job["remote_dir"], etag)
 
     if dry:
         return result(True, "dry_run", "dry-run 不下单", vdir)
