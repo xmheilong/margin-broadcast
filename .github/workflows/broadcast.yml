@@ -7,7 +7,11 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: '强制完整播报（忽略"无新数据"判断）'
+        description: '强制完整播报；下载任务只绕过调度窗口（同名去重仍保留）'
+        type: boolean
+        default: false
+      redownload:
+        description: '强制重新下载（跳过同名去重，仅在文件损坏需覆盖时勾选）'
         type: boolean
         default: false
       dry:
@@ -78,7 +82,10 @@ jobs:
         run: |
           set -o pipefail   # 让 | tee 不掩蔽 python 的退出码
           ARGS=""
+          # force 只绕过网盘任务的调度窗口，去重预检照常执行（与定时触发同一条链）；
+          # 确需覆盖已存在文件时才勾 redownload。
           if [ "${{ inputs.force }}" = "true" ]; then ARGS="$ARGS --force"; fi
+          if [ "${{ inputs.redownload }}" = "true" ]; then ARGS="$ARGS --redownload"; fi
           if [ "${{ inputs.dry }}" = "true" ]; then ARGS="$ARGS --dry-run"; fi
           if [ -n "${{ inputs.only }}" ]; then ARGS="$ARGS --only ${{ inputs.only }}"; fi
           echo "运行参数: [${ARGS}]"

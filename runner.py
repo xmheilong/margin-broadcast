@@ -13,7 +13,7 @@
     2. 用 ``@register("任务名")`` 装饰它
 
 任务函数约定：
-    - ctx: dict，含 dry_run / force / rebuild / extra 等本次运行开关
+    - ctx: dict，含 dry_run / force / rebuild / redownload / extra 等本次运行开关
     - 返回值: dict，runner 汇总 JSON 会收集；异常会被捕获，不阻断后续任务
     - 依赖延迟 import：在任务函数内部 import，避免一个任务缺依赖拖垮整个池子
     - 打印到 stdout 的最后一行 JSON 会被解析为该任务的结构化结果（兼容原 margin_daily 契约）
@@ -21,7 +21,8 @@
 用法：
     python runner.py                 # 跑全部注册任务
     python runner.py --dry-run       # dry 模式透传给各任务
-    python runner.py --force         # 强制模式透传给各任务
+    python runner.py --force         # 强制模式透传给各任务（下载任务只绕过调度门禁）
+    python runner.py --redownload    # 下载任务：跳过同名去重强制重下（默认不去重不跳过）
     python runner.py --list          # 列出已注册任务（不需要任何业务依赖）
     python runner.py --only margin_daily   # 只跑指定任务
 """
@@ -110,6 +111,7 @@ def task_download_queue(ctx):
 
     新增下载任务只改 netdisk_tasks.json，不改本函数。
     调度门禁（weekdays / --force / --only）统一在 download_queue 内部判断。
+    --force 只绕过调度窗口；同名去重预检始终保留，只有 --redownload 才跳过。
     """
     try:
         import download_queue
@@ -130,7 +132,8 @@ def task_chrome_upload(ctx):
 def parse_args(argv):
     ap = argparse.ArgumentParser(description="两融播报任务池（Worker 触发，Runner 执行）")
     ap.add_argument("--dry-run", action="store_true", help="透传给任务：生成产物但不推送")
-    ap.add_argument("--force", action="store_true", help="透传给任务：强制完整播报")
+    ap.add_argument("--force", action="store_true", help="透传给任务：强制完整播报（下载任务只绕过调度）")
+    ap.add_argument("--redownload", action="store_true", help="透传给下载任务：跳过同名去重强制重下")
     ap.add_argument("--rebuild", action="store_true", help="透传给任务：只重建产物不推送")
     ap.add_argument("--list", action="store_true", help="列出已注册任务，不执行")
     ap.add_argument("--only", metavar="NAME", help="只执行指定任务（默认跑全部）")
@@ -157,10 +160,11 @@ def main(argv=None):
         "force": args.force,
         "rebuild": args.rebuild,
         "only": args.only,
+        "redownload": args.redownload,
     }
     print(f"[runner] 任务池启动：{len(selected)} 个任务 "
-          f"(dry={args.dry_run}, force={args.force}, rebuild={args.rebuild})",
-          file=sys.stderr)
+          f"(dry={args.dry_run}, force={args.force}, rebuild={args.rebuild}, "
+          f"redownload={args.redownload})", file=sys.stderr)
 
     results = []
     for name, fn in selected:

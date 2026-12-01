@@ -51,10 +51,14 @@ runner.py           注册名改为 download_queue，保留 chrome_upload 别名
 `force=True` 跳过预检强制重拉（仍进版本目录，不撞名）；
 `dry=True` 只返回版本目录，不 HEAD、不下单。
 
+> 2026-12-01 修正：`force` 不再由队列透传给 `sync_job`。`force` 只绕过调度窗口，
+> 同名去重预检始终保留（手动触发不能跳过去重）。确需覆盖已存在文件时才用
+> 独立的 `redownload` → `sync_job(job, force=redownload, ...)`。
+
 ## 调度与结果契约
 
 - 周日统一跑全部 JOBS（`weekday()==6`），非周日返回 `skipped`
-- `--force`：绕过周日门禁 + 强制重拉全部
+- `--force`：只绕过周日门禁（同名去重仍保留）；强制重拉全部用 `--redownload`
 - `--only download_queue`（或旧名 `chrome_upload`）：单独跑
 - 返回 JSON：`{ok, status, message, stages: {download: [单作业结果...]}}`
   顶层 `status`：`ok` / `error` / `up_to_date` / `skipped`

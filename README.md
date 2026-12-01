@@ -166,10 +166,12 @@ Workers 免费版单次调用 **CPU 上限 10ms**，Python 运行时（Pyodide/W
 ### 调度与运行
 
 每个任务独立 `schedule.weekdays`（Python weekday，周日=6）。Cloudflare 仍每天 dispatch
-一次，具体哪个任务今天跑由清单决定。`--force` / `--only download_queue` 绕过门禁。
-`--dry-run` 只展开并打印作业（不下单、不消耗网盘额度）。
+一次，具体哪个任务今天跑由清单决定。`--force` / `--only download_queue` **只绕过调度门禁**，
+同名去重预检始终保留（手动触发与定时触发走同一条处理链）；只有显式 `--redownload`
+才跳过去重强制重下。`--dry-run` 只展开并打印作业（不下单、不消耗网盘额度）。
 
-- **只登记、不立即推送**：加完清单条目由下次周日定时跑；真要即时验证用现有 `--force`。
+- **只登记、不立即推送**：加完清单条目由下次周日定时跑；真要即时验证用现有 `--force`
+  （已存在的同名文件仍会 `up_to_date` 跳过，不会重复下单）。
 - 新增/卸载任务只改 `netdisk_tasks.json`，`runner.py` / Worker 都不动。
 - `GITHUB_TOKEN`（GitHub 自带，Actions 里可用）用于查 releases；匿名也可，限 60 次/小时。
 - 设计文档见 [`docs/plans/2026-11-28-download-queue-design.md`](docs/plans/2026-11-28-download-queue-design.md)。
@@ -250,7 +252,7 @@ X.trash_remote_dir("/apps/文件上传/chrome/xunlei", sess)
 # runner.py
 @register("my_task")
 def task_my_task(ctx):
-    # ctx: {"dry_run": bool, "force": bool, "rebuild": bool}
+    # ctx: {"dry_run": bool, "force": bool, "rebuild": bool, "redownload": bool}
     # 依赖在函数内部 import（顶层 import 会拖垮整个池子）
     ...
     return {"ok": True, "status": "ok", "message": "..."}
@@ -258,7 +260,8 @@ def task_my_task(ctx):
 
 - 返回值 dict 会被收集进汇总 JSON 的 `tasks` 数组；抛异常会被捕获，**不阻断后续任务**。
 - 本地验证：`python runner.py --list`（零依赖）、`python runner.py --only my_task --dry-run`。
-- Worker 与 `broadcast.yml` 无需改动：它们只认 `force` / `dry` / `only`（`only` 用于单独跑某任务，浏览器端手动测试用）。
+- Worker 与 `broadcast.yml` 的通用开关：`force` / `dry` / `only` / `redownload`
+  （`only` 用于单独跑某任务；`redownload` 仅覆盖坏文件时用，默认不去重不跳过）。
 - 注意：需推送飞书的任务请复用 `feishu_app` / `baidu_upload` 等既有通道；
   `margin_daily` 的输出 JSON 契约（`status` / `feishu_ok`）会被汇总透传，
   供 `broadcast.yml` 校验步骤判读。
@@ -336,8 +339,9 @@ cp .env.example .env   # 填入四个飞书变量后 source/export
 
 python runner.py --list            # 列出任务池里的任务（零依赖）
 python runner.py --dry-run         # 任务池入口：跑全部任务但不推送
-python runner.py --force           # 任务池入口：强制完整播报
-python runner.py --only download_queue --dry-run # 单独冒烟队列（绕过调度门禁）
+python runner.py --force           # 任务池入口：强制完整播报（下载任务只绕过调度）
+python runner.py --redownload      # 下载任务：跳过同名去重强制重下（慎用）
+python runner.py --only download_queue --dry-run # 单独冒烟队列（绕过调度门禁，去重保留）
 python download_queue.py --dry-run  # 清单驱动冒烟：展开所有作业（零凭据、不下单）
 python chrome_upload.py --dry-run   # [兼容层] 同上
 
@@ -387,7 +391,8 @@ python margin_daily.py --backfill  # 独立回填交易所历史（慢任务，�
 ## 常见问题
 
 - **想立刻手动跑一次**：三选一——
-  ① GitHub → Actions → 两融每日播报 → Run workflow（可勾 `force` / `dry`）；
+  ① GitHub → Actions → 两融每日播报 → Run workflow（可勾 `force` / `dry` / `redownload`；
+     `force` 只绕过调度窗口，同名文件仍会跳过；确需覆盖才勾 `redownload`）；
   ② Worker 域名（不依赖 workers.dev，本机可达）：
   `curl "https://margin.olymshop.xyz/trigger?token=<TRIGGER_TOKEN>&dry=1[&force=1]"`；
   ③ `python nightly.py --ignore-today --dry`（本机强制 dispatch + dry，见备用触发器一节）。

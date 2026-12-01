@@ -15,8 +15,9 @@
     - baidu：baidu_offline.sync_job（cloud_dl）
     - xunlei：xunlei_offline.sync_job（api-pan.xunlei.com UPLOAD_TYPE_URL）
 
-调度：每个任务的 schedule.weekdays（Python weekday，周日=6）；--force / --only 绕过。
-     --dry-run 只展开并打印版本目录（不下单）。
+调度：每个任务的 schedule.weekdays（Python weekday，周日=6）；--force / --only 只绕过
+     调度门禁，同名去重预检始终保留（手动触发走同一条处理链）。
+     只有显式 --redownload 才跳过去重预检强制重下。--dry-run 只展开并打印版本目录（不下单）。
 新增任务：只改 netdisk_tasks.json 加一条 dict，不动本文件。
 """
 import datetime
@@ -65,7 +66,10 @@ def load_manifest():
 
 
 def is_scheduled(task, force=False, only=False):
-    """任务级调度门禁：weekdays 命中才跑；--force / --only 全绕过。"""
+    """任务级调度门禁：weekdays 命中才跑；--force / --only 绕过调度窗口。
+
+    注意这里只决定是否「今天跑」，不涉及作业内部的同名去重预检。
+    """
     if force or only:
         return True
     schedule = task.get("schedule") or {}
@@ -251,8 +255,9 @@ def expand_tasks(manifest, force=False, only=False):
 # ---------------------------------------------------------------------------
 def run(ctx):
     dry = ctx.get("dry_run", False)
-    force = ctx.get("force", False)
+    force = ctx.get("force", False)            # 只绕过调度窗口
     only = ctx.get("only")
+    redownload = ctx.get("redownload", False)  # 显式强制重下才跳过去重
 
     manifest = load_manifest()
     expanded = expand_tasks(manifest, force=force, only=only)
@@ -280,7 +285,10 @@ def run(ctx):
                          "name": job.get("name"), "version_dir": "",
                          "message": "未知 driver: {}".format(driver)}
                 else:
-                    r = sync(job, force=force, dry=dry)
+                    # force 已在 expand_tasks 里消费掉（仅调度门禁），不能再透传给
+                    # sync_job——否则手动触发会跳过去重预检，产生 (1)/(2) 副本。
+                    # 只有显式 redownload 才允许跳过去重。
+                    r = sync(job, force=redownload, dry=dry)
             except Exception as e:
                 r = {"ok": False, "status": "error", "key": job.get("key"),
                      "name": job.get("name"), "version_dir": "", "message": repr(e)}
@@ -307,8 +315,11 @@ if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser(description="网盘离线下载队列（清单驱动，百度+迅雷并行）")
     ap.add_argument("--dry-run", action="store_true", help="只展开并打印作业版本目录，不下单")
-    ap.add_argument("--force", action="store_true", help="强制全量重拉（绕过调度门禁）")
+    ap.add_argument("--force", action="store_true", help="绕过调度门禁（同名去重预检仍保留）")
+    ap.add_argument("--redownload", action="store_true",
+                    help="强制重新下载（跳过同名去重，仅确认文件损坏时用）")
     args = ap.parse_args()
-    res = run({"dry_run": args.dry_run, "force": args.force})
+    res = run({"dry_run": args.dry_run, "force": args.force,
+               "redownload": args.redownload})
     print(json.dumps(res, ensure_ascii=False, indent=2))
     sys.exit(0 if res["ok"] else 1)

@@ -88,8 +88,9 @@ flowchart LR
 - **失败降级**：HEAD / list / 下单任一异常都不误判"已最新"，照常重新拉取。
 - **下载源覆盖**：`CHROME_WIN_URL` / `CHROME_MAC_URL` / `CHROME_LINUX_URL` 各自可覆盖。
 - **调度**：每个任务在 `netdisk_tasks.json` 里写 `schedule.weekdays`（周日=6），
-  非窗口返回 `skipped`；`--force` 或 `--only download_queue` 可强制
-  （旧名 `chrome_upload` 为兼容别名）。
+  非窗口返回 `skipped`；`--force` 或 `--only download_queue` **只绕过调度窗口**，
+  同名去重预检始终保留（手动触发与定时触发同一条链）；只有显式 `--redownload`
+  才跳过去重强制重下（旧名 `chrome_upload` 为兼容别名）。
 - **每天触发**：Worker 每天 08:45 UTC 都会 dispatch，任务池内按清单 weekdays 过滤，
   无需 Worker 改 cron。
 - **未做**：拉取成功后暂不飞书通知（如需可复用 `feishu_app.send_text`）。
@@ -203,8 +204,9 @@ def task_my_task(ctx):
     return do_work(ctx)
 ```
 
-注意：Worker 和 `broadcast.yml` 透传 `force` / `dry` / `only` 三个通用开关，
-任务特有参数走 `ctx` 的扩展字段或环境变量（GitHub Secrets）。
+注意：Worker 和 `broadcast.yml` 透传 `force` / `dry` / `only` / `redownload` 四个通用开关
+（`force` 只绕过调度窗口，`redownload` 才跳过同名去重），任务特有参数走 `ctx` 的扩展字段
+或环境变量（GitHub Secrets）。
 
 ## 6. 卸载 / 停用任务
 
@@ -234,6 +236,8 @@ curl "https://margin.olymshop.xyz/trigger?token=<TRIGGER_TOKEN>&dry=1&force=1"
 
 # Actions 里单独真实跑 chrome（验证 BDUSS 等 Secrets）：
 #   broadcast.yml → Run workflow → only=download_queue, force=true
+# 注意 force 只绕过调度窗口，同名文件仍会 up_to_date 跳过（不会刷重复副本）；
+# 确需覆盖坏文件时才勾 redownload=true。
 # 日志应见 3 条 "cloud_dl add_task → .../{etag}/"，迅雷作业刷新后新链头会自动
 # 写回 Secret；2026-11-29 已实测三平台双网盘真实落盘 + 重复触发幂等。
 ```
