@@ -105,18 +105,8 @@ def asset_subdir(asset_name):
     return name
 
 
-def resolve_asset_url(url, log_prefix="gh"):
-    """把 GitHub release 的 302 下载地址解析成最终直链。
-
-    browser_download_url 指向 github.com，会 302 到 release-assets.githubusercontent.com
-    的带签名直链；百度/迅雷离线服务端抓不到这层跳转，必须喂最终直链。
-    用 Range: bytes=0-0 + 自定义 NoRedirect handler 只读 Location，不下载文件体。
-
-    代理：urllib 默认读 http_proxy/https_proxy 环境变量。
-      本地设了瓦特代理就走代理；GitHub Actions 不设则直连。代码不硬编码代理地址。
-
-    解析失败时回退原 URL（并告警），不阻断下单。
-    """
+def _resolve_302(url, extra_headers=None, timeout=60):
+    """用 NoRedirect 只取 302 Location，不下载文件体。返回 Location 或 ''。"""
     class _NoRedirect(urllib.request.HTTPRedirectHandler):
         def __init__(self):
             self.location = None
@@ -127,20 +117,46 @@ def resolve_asset_url(url, log_prefix="gh"):
 
     nr = _NoRedirect()
     opener = urllib.request.build_opener(nr)
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Range": "bytes=0-0"})
+    headers = {"User-Agent": UA, "Range": "bytes=0-0"}
+    headers.update(extra_headers or {})
+    req = urllib.request.Request(url, headers=headers)
     try:
-        opener.open(req, timeout=60)
+        opener.open(req, timeout=timeout)
     except urllib.error.HTTPError as exc:
         # 302 被 NoRedirect 拦下后以 HTTPError 抛出：Location 优先取回调记录的，
         # 兜底从响应头取（不同 urllib 版本行为可能不同）
         if not nr.location:
             nr.location = exc.headers.get("Location") if exc.headers else None
-    except Exception as exc:
-        print("[{}] 解析直链失败，回退原 URL: {!r}".format(log_prefix, exc),
-              file=sys.stderr)
-        return url
-    if nr.location:
-        return nr.location
+    except Exception:
+        return ""
+    return nr.location or ""
+
+
+def resolve_asset_url(url, log_prefix="gh", api_url=""):
+    """把 GitHub release 的下载地址解析成最终直链。
+
+    browser_download_url 指向 github.com，会 302 到 release-assets.githubusercontent.com
+    的带签名直链；百度/迅雷离线服务端抓不到这层跳转，必须喂最终直链。
+    用 Range: bytes=0-0 + 自定义 NoRedirect handler 只读 Location，不下载文件体。
+
+    两级解析（本地网络对 github.com 主站下载路径可能超时，但 api.github.com 可达）：
+      1. browser_download_url（github.com）
+      2. 失败时回退 api_url = api.github.com/repos/.../releases/assets/{id}
+         （带 Accept: application/octet-stream 同样 302 到最终直链）
+    解析失败时回退原 URL（并告警），不阻断下单。
+    """
+    # 优先 api.github.com（本地网络对 github.com 主站下载路径常超时）；
+    # 失败再兜底 browser_download_url（github.com，CI 上通常可达）。
+    loc = ""
+    if api_url:
+        loc = _resolve_302(api_url, extra_headers={"Accept": "application/octet-stream"},
+                           timeout=15)
+    if not loc:
+        print("[{}] api.github.com 直链解析失败，改试 github.com browser_download_url".format(
+            log_prefix), file=sys.stderr)
+        loc = _resolve_302(url, timeout=15)
+    if loc:
+        return loc
     print("[{}] 未取得 302 Location，回退原 URL: {}".format(log_prefix, url),
           file=sys.stderr)
     return url
@@ -178,7 +194,9 @@ def expand_github_release(task, defaults):
             continue
         # 关键：解析 302 → 直链（百度/迅雷离线服务端抓不到 GitHub 的跳转）
         if url not in url_cache:
-            url_cache[url] = resolve_asset_url(url, log_prefix=task["key"])
+            asset_id = asset.get("id")
+            api_url = "{}/repos/{}/releases/assets/{}".format(GITHUB_API, repo, asset_id) if asset_id else ""
+            url_cache[url] = resolve_asset_url(url, log_prefix=task["key"], api_url=api_url)
         url = url_cache[url]
         for driver in drivers:
             label = "百度" if driver == "baidu" else "迅雷"
