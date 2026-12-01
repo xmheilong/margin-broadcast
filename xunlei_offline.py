@@ -448,8 +448,12 @@ def offline_add(source_url, parent_id, filename, sess, timeout=60):
     return task
 
 
-def offline_wait(task_ids, sess, timeout=CHECK_TIMEOUT, log_prefix="xunlei"):
-    """轮询离线任务直到全部完成。返回 (ok, 说明)。"""
+def _poll_offline(task_ids, sess, timeout=CHECK_TIMEOUT, log_prefix="xunlei"):
+    """轮询一批离线任务直到全部完成/失败/超时。
+
+    一批任务共用一轮 `tasks?type=offline` 查询（而不是每个任务各轮询一轮）。
+    返回 (ok, 说明, {task_id: 最后状态})。
+    """
     pending = {str(t) for t in task_ids}
     deadline = time.time() + timeout
     last = {}
@@ -473,12 +477,54 @@ def offline_wait(task_ids, sess, timeout=CHECK_TIMEOUT, log_prefix="xunlei"):
             if phase == "PHASE_TYPE_COMPLETE":
                 pending.discard(tid)
             elif phase == "PHASE_TYPE_ERROR":
-                return False, "任务 {} 失败: {}".format(tid, last[tid])
+                return False, "任务 {} 失败: {}".format(tid, last[tid]), last
         if pending:
             time.sleep(CHECK_INTERVAL)
     if pending:
-        return False, "任务超时未完成: {} 最后状态 {}".format(sorted(pending), last)
-    return True, "全部 {} 个离线任务完成".format(len(task_ids))
+        return False, "任务超时未完成: {} 最后状态 {}".format(sorted(pending), last), last
+    return True, "全部 {} 个离线任务完成".format(len(task_ids)), last
+
+
+def offline_wait(task_ids, sess, timeout=CHECK_TIMEOUT, log_prefix="xunlei"):
+    """单批任务的兼容包装：返回 (ok, 说明)。"""
+    ok, why, _ = _poll_offline(task_ids, sess, timeout, log_prefix)
+    return ok, why
+
+
+def _result(job, ok, status, message, vdir="", tid=None, save_path=""):
+    """统一单作业结果结构（与 baidu_offline.sync_job 一致）。"""
+    return {"ok": ok, "status": status, "key": job.get("key", "?"),
+            "name": job.get("name", job.get("key", "?")),
+            "version_dir": vdir, "task_id": tid, "save_path": save_path,
+            "message": message}
+
+
+def _version_dir_for_job(job, log_prefix):
+    """返回 (vdir, error)；预置 version（release tag）优先，否则 HEAD 取 ETag。"""
+    version = job.get("version")
+    if version:
+        return version_dir(job["remote_dir"], version), None
+    etag = http_head_etag(job["url"], log_prefix=log_prefix)
+    if not etag:
+        return "", "ETag 获取失败"
+    return version_dir(job["remote_dir"], etag), None
+
+
+def _already_exists(job, parent_id, sess, log_prefix):
+    """同名预检，返回 (exists, error)。list 失败重试，仍失败则报错、不盲目下单。"""
+    name = job["filename"]
+    last_err = None
+    for attempt in range(3):
+        try:
+            names = [f["name"] for f in list_dir(parent_id, sess)]
+            return name in names, None
+        except Exception as e:
+            last_err = e
+            if attempt < 2:
+                print("[{}] 预检 list 失败，重试 {}/2: {!r}".format(
+                    log_prefix, attempt + 1, e), file=sys.stderr)
+                time.sleep(3)
+    return False, "预检 list 失败（不盲目下单，避免重复）: {!r}".format(last_err)
 
 
 def sync_job(job, force=False, dry=False):
@@ -488,65 +534,103 @@ def sync_job(job, force=False, dry=False):
     {ok, status, key, name, version_dir, task_id, save_path, message}
     status: ok / up_to_date / dry_run / error
     """
-    key = job.get("key", "?")
-    name = job.get("name", key)
-    prefix = key
-
-    def result(ok, status, message, vdir="", tid=None, save_path=""):
-        return {"ok": ok, "status": status, "key": key, "name": name,
-                "version_dir": vdir, "task_id": tid, "save_path": save_path,
-                "message": message}
-
-    # 作业可预置 version（如 GitHub release tag）直接当版本目录名；否则 HEAD 取 ETag
-    version = job.get("version")
-    if version:
-        vdir = version_dir(job["remote_dir"], version)
-    else:
-        etag = http_head_etag(job["url"], log_prefix=prefix)
-        if not etag:
-            return result(False, "error", "ETag 获取失败")
-        vdir = version_dir(job["remote_dir"], etag)
-
+    prefix = job.get("key", "?")
+    vdir, err = _version_dir_for_job(job, prefix)
+    if err:
+        return _result(job, False, "error", err)
     if dry:
-        return result(True, "dry_run", "dry-run 不下单", vdir)
+        return _result(job, True, "dry_run", "dry-run 不下单", vdir)
 
     try:
         sess = _session()
         parent_id = ensure_remote_dir(vdir, sess)
     except Exception as e:
-        return result(False, "error", "目录准备失败: {!r}".format(e), vdir)
+        return _result(job, False, "error", "目录准备失败: {!r}".format(e), vdir)
 
     if not force:
-        # 预检失败不能盲目下单：网络抖动会造成 (1) 副本。重试后仍失败则报错，
-        # 让下次 run 重新预检。
-        names = None
-        last_err = None
-        for attempt in range(3):
-            try:
-                names = [f["name"] for f in list_dir(parent_id, sess)]
-                break
-            except Exception as e:
-                last_err = e
-                if attempt < 2:
-                    print("[{}] 预检 list 失败，重试 {}/2: {!r}".format(
-                        prefix, attempt + 1, e), file=sys.stderr)
-                    time.sleep(3)
-        if names is None:
-            return result(False, "error",
-                          "预检 list 失败（不盲目下单，避免重复）: {!r}".format(last_err), vdir)
-        if job["filename"] in names:
-            return result(True, "up_to_date", "版本目录已有 {}".format(job["filename"]), vdir)
+        exists, err = _already_exists(job, parent_id, sess, prefix)
+        if err:
+            return _result(job, False, "error", err, vdir)
+        if exists:
+            return _result(job, True, "up_to_date",
+                           "版本目录已有 {}".format(job["filename"]), vdir)
 
     try:
         task = offline_add(job["url"], parent_id, job["filename"], sess)
     except Exception as e:
-        return result(False, "error", "下单失败: {!r}".format(e), vdir)
+        return _result(job, False, "error", "下单失败: {!r}".format(e), vdir)
 
     tid = task.get("id")
     ok, why = offline_wait([tid], sess, log_prefix=prefix)
     if not ok:
-        return result(False, "error", why, vdir, tid)
-    return result(True, "ok", why, vdir, tid, vdir)
+        return _result(job, False, "error", why, vdir, tid)
+    return _result(job, True, "ok", why, vdir, tid, vdir)
+
+
+def sync_jobs(jobs, force=False, dry=False):
+    """批量作业：先全部预检+下单，再一轮轮询，云添加并行进行。
+
+    单个 sync_job 是「下单 → 等该文件下载完 → 再下一个」，N 个作业串行 N 次。
+    这里拆成两段：阶段 1 在一个共享会话里把缺文件的作业全部下单（每次只有几个
+    HTTP 请求，秒级）；阶段 2 用一轮 `tasks?type=offline` 查询同时轮询所有任务。
+    下载由迅雷服务器完成，Runner 不下行不上传，所以并行只受账号额度限制。
+
+    必须共享同一个 sess：refresh_token 是轮换式单次的，多线程各自 _session()
+    会互相踢掉链头。这里全程单线程，只在等待阶段「同时」等 N 个任务。
+    """
+    results = [None] * len(jobs)
+    pending = []  # (idx, job, task_id, vdir, prefix)
+    sess = None
+
+    # 阶段 1：预检 + 下单（串行但只有 API 请求；重复触发仍按同名去重跳过）
+    for idx, job in enumerate(jobs):
+        prefix = job.get("key", "?")
+        vdir, err = _version_dir_for_job(job, prefix)
+        if err:
+            results[idx] = _result(job, False, "error", err)
+            continue
+        if dry:
+            results[idx] = _result(job, True, "dry_run", "dry-run 不下单", vdir)
+            continue
+        try:
+            if sess is None:
+                sess = _session()
+            parent_id = ensure_remote_dir(vdir, sess)
+        except Exception as e:
+            results[idx] = _result(job, False, "error",
+                                   "目录准备失败: {!r}".format(e), vdir)
+            continue
+        if not force:
+            exists, err = _already_exists(job, parent_id, sess, prefix)
+            if err:
+                results[idx] = _result(job, False, "error", err, vdir)
+                continue
+            if exists:
+                results[idx] = _result(job, True, "up_to_date",
+                                       "版本目录已有 {}".format(job["filename"]), vdir)
+                continue
+        try:
+            task = offline_add(job["url"], parent_id, job["filename"], sess)
+        except Exception as e:
+            results[idx] = _result(job, False, "error",
+                                   "下单失败: {!r}".format(e), vdir)
+            continue
+        pending.append((idx, job, task.get("id"), vdir, prefix))
+
+    # 阶段 2：统一轮询所有已提交任务（下载在迅雷侧并行进行）
+    if pending:
+        ok, why, statuses = _poll_offline(
+            [tid for _, _, tid, _, _ in pending], sess, log_prefix="xunlei-batch")
+        for idx, job, tid, vdir, prefix in pending:
+            if ok:
+                results[idx] = _result(job, True, "ok", why, vdir, tid, vdir)
+            else:
+                st = statuses.get(str(tid), {})
+                results[idx] = _result(
+                    job, False, "error",
+                    "任务 {} 未完成: {}（最后状态 {}）".format(tid, why, st),
+                    vdir, tid)
+    return results
 
 
 if __name__ == "__main__":

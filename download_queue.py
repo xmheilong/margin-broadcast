@@ -12,8 +12,9 @@
 
 通用能力：HEAD ETag → 版本目录隔离 → 增量预检 → 网盘离线下单 → 轮询。
 支持两个并列驱动（按作业 driver 字段分发，默认 baidu）：
-    - baidu：baidu_offline.sync_job（cloud_dl）
-    - xunlei：xunlei_offline.sync_job（api-pan.xunlei.com UPLOAD_TYPE_URL）
+    - baidu：baidu_offline.sync_job（cloud_dl，逐作业等待）
+    - xunlei：xunlei_offline.sync_jobs（api-pan.xunlei.com UPLOAD_TYPE_URL；
+      共享一个会话先全部下单再统一轮询，多个云添加并行，只受账号额度限制）
 
 调度：每个任务的 schedule.weekdays（Python weekday，周日=6）；--force / --only 只绕过
      调度门禁，同名去重预检始终保留（手动触发走同一条处理链）。
@@ -263,6 +264,7 @@ def run(ctx):
     expanded = expand_tasks(manifest, force=force, only=only)
 
     results = []
+    xunlei_slots = []  # (results 下标, job, task_key)：迅雷作业统一批量处理
     for key, jobs, err, state in expanded:
         if state == "skipped":
             results.append({"ok": True, "status": "skipped", "task": key,
@@ -277,8 +279,15 @@ def run(ctx):
         for job in jobs:
             if job.get("enabled") is False:
                 continue
+            driver = job.get("driver", "baidu")
+            if driver == "xunlei":
+                # 占位：稍后由 sync_jobs 一次下单全部迅雷作业、统一轮询，
+                # 云添加并行进行（下载在迅雷服务器侧）。占位保持结果顺序不变。
+                slot = len(results)
+                results.append(None)
+                xunlei_slots.append((slot, job, key))
+                continue
             try:
-                driver = job.get("driver", "baidu")
                 sync = DRIVERS.get(driver)
                 if sync is None:
                     r = {"ok": False, "status": "error", "key": job.get("key"),
@@ -294,6 +303,17 @@ def run(ctx):
                      "name": job.get("name"), "version_dir": "", "message": repr(e)}
             r["task"] = key
             results.append(r)
+
+    if xunlei_slots:
+        xjobs = [job for _, job, _ in xunlei_slots]
+        try:
+            rs = xunlei_offline.sync_jobs(xjobs, force=redownload, dry=dry)
+        except Exception as e:
+            rs = [{"ok": False, "status": "error",
+                   "message": "迅雷批量下单失败: {!r}".format(e)} for _ in xjobs]
+        for (slot, job, task_key), r in zip(xunlei_slots, rs):
+            r["task"] = task_key
+            results[slot] = r
 
     failed = [r for r in results if not r.get("ok") or r.get("status") == "error"]
     ok = not failed
