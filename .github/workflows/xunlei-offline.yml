@@ -112,6 +112,7 @@ jobs:
                   sys.exit(0 if ok else 1)
           except Exception as e:
               print("::error::" + repr(e)[:400]); sys.exit(1)
+          PY
 
       - name: 回写迅雷新链头到 Secret（跨 run 自接力）
         if: always()
@@ -136,4 +137,3 @@ jobs:
           fi
           printf '%s' "$NEW_RT" | gh secret set XUNLEI_REFRESH_TOKEN --repo "$REPO"
           echo "新链头已回写 GitHub Secret XUNLEI_REFRESH_TOKEN"
-          PY
