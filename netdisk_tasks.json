@@ -64,7 +64,15 @@
       "type": "github_release",
       "repo": "sheying2013/OpenBrowser",
       "remote_dir": "/apps/文件上传/OpenBrowser",
-      "schedule": { "weekdays": [6] },
+      "schedule": { "weekdays": [3] },
+      "exclude": []
+    },
+    {
+      "key": "Sandboxie",
+      "type": "github_release",
+      "repo": "sandboxie-plus/Sandboxie",
+      "remote_dir": "/apps/文件上传/Sandboxie",
+      "schedule": { "weekdays": [0] },
       "exclude": []
     }
   ]
