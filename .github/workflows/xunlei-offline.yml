@@ -1,7 +1,8 @@
 name: 迅雷离线下载（手动单次）
 
 # 把源 URL 交给迅雷服务器，由它直连拉取到网盘：Runner 不下行、不上传。
-# 只依赖仓库根的 xunlei_offline.py（纯标准库）；与 runner.py / download_queue.py 解耦。
+# 手动触发只绕过定时调度窗口；其余逻辑与定时触发完全一致，统一调用
+# xunlei_offline.sync_job（ETag 版本目录 → 同名预检 → 缺则下单并轮询）。
 #
 # 链头 refresh_token 是轮换式的：本 workflow 刷新后把新链头写回 GitHub
 # Secret XUNLEI_REFRESH_TOKEN（需 GH_SECRETS_PAT），下次运行自动接力。
@@ -33,11 +34,6 @@ on:
         required: false
         type: string
         default: '745398246'
-      wait:
-        description: '等待离线任务完成后返回'
-        required: false
-        type: boolean
-        default: true
 
 permissions:
   contents: read
@@ -62,7 +58,6 @@ jobs:
           IN_REMOTE_DIR: ${{ inputs.remote_dir }}
           IN_REFRESH_TOKEN: ${{ inputs.refresh_token }}
           IN_USER_ID: ${{ inputs.user_id }}
-          IN_WAIT: ${{ inputs.wait }}
           XUNLEI_REFRESH_TOKEN: ${{ secrets.XUNLEI_REFRESH_TOKEN }}
           XUNLEI_USER_ID: ${{ secrets.XUNLEI_USER_ID }}
         run: |
@@ -89,29 +84,17 @@ jobs:
           if not filename:
               filename = os.path.basename(urllib.parse.urlparse(url).path) or "offline.bin"
           remote_dir = (os.environ.get("IN_REMOTE_DIR") or "").strip() or "/apps/文件上传/chrome/xunlei"
-          do_wait = (os.environ.get("IN_WAIT") or "true").lower() == "true"
 
-          out = {"url": url, "filename": filename, "remote_dir": remote_dir}
-          try:
-              etag = X.http_head_etag(url, log_prefix="ci")
-              vdir = X.version_dir(remote_dir, etag)
-              sess = X._session()
-              out["auth"] = "ok"
-              out["version_dir"] = vdir
-              parent_id = X.ensure_remote_dir(vdir, sess)
-              task = X.offline_add(url, parent_id, filename, sess)
-              out["task_id"] = task.get("id")
-              print(json.dumps(out, ensure_ascii=False, indent=2), flush=True)
-              if not out["task_id"]:
-                  print("::error::未返回 task_id"); sys.exit(1)
-              if do_wait:
-                  ok, why = X.offline_wait([out["task_id"]], sess,
-                                           timeout=1500, log_prefix="ci")
-                  out["wait"] = {"ok": ok, "message": why}
-                  print(json.dumps(out, ensure_ascii=False, indent=2), flush=True)
-                  sys.exit(0 if ok else 1)
-          except Exception as e:
-              print("::error::" + repr(e)[:400]); sys.exit(1)
+          # 与定时触发同一套 sync_job：版本目录隔离 + 同名预检 + 缺则下单轮询
+          job = {"key": "manual", "name": "手动离线", "url": url,
+                 "filename": filename, "remote_dir": remote_dir}
+          r = X.sync_job(job)
+          out = {"url": url, "filename": filename, "remote_dir": remote_dir,
+                 "status": r.get("status"), "version_dir": r.get("version_dir"),
+                 "task_id": r.get("task_id"), "save_path": r.get("save_path"),
+                 "message": r.get("message")}
+          print(json.dumps(out, ensure_ascii=False, indent=2), flush=True)
+          sys.exit(0 if r.get("ok") else 1)
           PY
 
       - name: 回写迅雷新链头到 Secret（跨 run 自接力）
