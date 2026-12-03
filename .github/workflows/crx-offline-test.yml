@@ -17,6 +17,14 @@ on:
         type: choice
         options: [baidu, xunlei]
         default: baidu
+      source_url:
+        description: '直接给定源 URL 做对照（留空则从 chrome_id 解析 CRX）'
+        type: string
+        default: ''
+      filename:
+        description: 'source_url 的落盘文件名（对照用，留空从 URL 末段推断）'
+        type: string
+        default: ''
       force:
         description: '跳过同名去重（仅文件损坏需覆盖时勾选）'
         type: boolean
@@ -47,6 +55,8 @@ jobs:
         env:
           CHROME_ID: ${{ inputs.chrome_id }}
           DRIVER: ${{ inputs.driver }}
+          SOURCE_URL: ${{ inputs.source_url }}
+          IN_FILENAME: ${{ inputs.filename }}
           FORCE: ${{ inputs.force }}
           BAIDU_BDUSS: ${{ secrets.BAIDU_BDUSS }}
           BAIDU_STOKEN: ${{ secrets.BAIDU_STOKEN }}
@@ -59,6 +69,10 @@ jobs:
           : > .env.local   # 迅雷链头刷新后落盘，供下一步写回 Secret
           ARGS=""
           if [ "$FORCE" = "true" ]; then ARGS="$ARGS --force"; fi
+          if [ -n "$SOURCE_URL" ]; then
+            ARGS="$ARGS --crx-url $SOURCE_URL"
+            if [ -n "$IN_FILENAME" ]; then ARGS="$ARGS --filename $IN_FILENAME"; fi
+          fi
           # shellcheck disable=SC2086
           python crx_download_test.py "$CHROME_ID" --driver "$DRIVER" $ARGS | tee crx_offline_result.json
           python3 -c '
