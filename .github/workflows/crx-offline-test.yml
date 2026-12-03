@@ -1,0 +1,89 @@
+name: CRX 网盘离线下载实验（海外 Runner）
+
+# 验证 clients2.googleusercontent.com 的 CRX 最终直链能否被百度/迅雷离线
+# 服务端直接拉取（不经 Runner 下载/上传）。两个 driver 各自独立 job，互不影响。
+# 前置：crx-resolve.yml 已验证解析可达；本地 10 个测试全绿（无凭据、不联网）。
+# 用独立测试目录 /apps/文件上传/crx-test，不污染正式 chrome 目录。
+
+on:
+  workflow_dispatch:
+    inputs:
+      chrome_id:
+        description: 'Chrome 扩展 ID（默认篡改猴）'
+        type: string
+        default: 'dhdgffkkebhmkfjojejmpbldmpobfkfo'
+      driver:
+        description: '网盘驱动'
+        type: choice
+        options: [baidu, xunlei]
+        default: baidu
+      force:
+        description: '跳过同名去重（仅文件损坏需覆盖时勾选）'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 本地逻辑自检
+        run: |
+          python test_crx_resolver.py
+          python test_crx_download_test.py
+
+      - name: 解析 CRX 直链并离线下载
+        env:
+          CHROME_ID: ${{ inputs.chrome_id }}
+          DRIVER: ${{ inputs.driver }}
+          FORCE: ${{ inputs.force }}
+          BAIDU_BDUSS: ${{ secrets.BAIDU_BDUSS }}
+          BAIDU_STOKEN: ${{ secrets.BAIDU_STOKEN }}
+          BAIDU_CVSRF: ${{ secrets.BAIDU_CVSRF }}
+          XUNLEI_REFRESH_TOKEN: ${{ secrets.XUNLEI_REFRESH_TOKEN }}
+          XUNLEI_ACCESS_TOKEN: ${{ secrets.XUNLEI_ACCESS_TOKEN }}
+          XUNLEI_USER_ID: ${{ secrets.XUNLEI_USER_ID }}
+          XUNLEI_DEVICE_ID: ${{ secrets.XUNLEI_DEVICE_ID }}
+        run: |
+          : > .env.local   # 迅雷链头刷新后落盘，供下一步写回 Secret
+          ARGS=""
+          if [ "$FORCE" = "true" ]; then ARGS="$ARGS --force"; fi
+          # shellcheck disable=SC2086
+          python crx_download_test.py "$CHROME_ID" --driver "$DRIVER" $ARGS | tee crx_offline_result.json
+          python3 -c '
+          import json, sys
+          d = json.load(open("crx_offline_result.json"))
+          if not d.get("ok"):
+              print("::error::离线下载失败:", d.get("stage"), d.get("error") or d.get("result", {}).get("message")); sys.exit(1)
+          r = d.get("result", {})
+          print("状态:", r.get("status"), "| 版本目录:", r.get("version_dir"), "| 保存路径:", r.get("save_path"))
+          '
+
+      - name: 回写迅雷新链头到 Secret
+        if: ${{ inputs.driver == 'xunlei' && always() }}
+        env:
+          GH_TOKEN: ${{ secrets.GH_SECRETS_PAT }}
+          REPO: ${{ github.repository }}
+        run: |
+          NEW_RT=$(grep '^XUNLEI_REFRESH_TOKEN=' .env.local 2>/dev/null | head -1 | cut -d= -f2-)
+          if [ -z "$NEW_RT" ]; then
+            echo "本次无链头刷新，跳过回写"
+            exit 0
+          fi
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::未配置 GH_SECRETS_PAT，新链头未回写，下次 run 可能失败"
+            exit 0
+          fi
+          printf '%s' "$NEW_RT" | gh secret set XUNLEI_REFRESH_TOKEN --repo "$REPO"
+          echo "新链头已回写 GitHub Secret"
