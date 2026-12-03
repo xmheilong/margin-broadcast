@@ -1,0 +1,52 @@
+name: CRX 直链解析实验（海外 Runner）
+
+# 验证 chromeId → clients2.google.com 302 → 最终 CRX 直链是否可达。
+# 本机不可达 google，真实解析必须在 GitHub Runner 上跑；本地已用 302 假服务
+# 验证 URL 构造与 NoRedirect 逻辑（test_crx_resolver.py，4 测试全绿）。
+# 这是最小实验，不碰下载队列、不下单，只打印解析结果。
+
+on:
+  workflow_dispatch:
+    inputs:
+      chrome_id:
+        description: 'Chrome 扩展 ID（默认篡改猴）'
+        type: string
+        default: 'dhdgffkkebhmkfjojejmpbldmpobfkfo'
+      prodversion:
+        description: 'Chrome 版本号'
+        type: string
+        default: '131.0.0.0'
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 本地逻辑自检
+        run: python test_crx_resolver.py
+
+      - name: 解析真实 CRX 直链
+        env:
+          CHROME_ID: ${{ inputs.chrome_id }}
+          PRODVERSION: ${{ inputs.prodversion }}
+        run: |
+          python crx_resolver.py "$CHROME_ID" --prodversion "$PRODVERSION" | tee crx_result.json
+          python3 -c '
+          import json, sys
+          d = json.load(open("crx_result.json"))
+          if not d.get("ok"):
+              print("::error::CRX 直链解析失败:", d.get("error")); sys.exit(1)
+          print("最终直链:", d["crx_url"])
+          print("文件名:", d["filename"])
+          '
