@@ -1,0 +1,149 @@
+{
+  "generatedAt": "2026-12-04T09:18:30.601Z",
+  "source": "data/netdisk-targets.json (top50)",
+  "worker": "crx-packs",
+  "versionId": "cea1129b-c8c5-429a-a0a8-3e13d5022e29",
+  "customDomain": "crx.olymshop.xyz",
+  "customDomainStatus": "PENDING_DNS: route bound via wrangler, but DNS record not created; OAuth token has zone(read) only -> cannot add DNS record or custom-domain API (405)",
+  "workersDevUrl": "https://crx-packs.forestcity.workers.dev",
+  "workersDevNote": "deployed; overseas reachable; local network DNS for workers.dev poisoned (103.73.161.52) so local curl cannot verify",
+  "total": 50,
+  "successCount": 35,
+  "failCount": 15,
+  "urls": {
+    "12476": "https://crx.olymshop.xyz/12476.zip",
+    "14741": "https://crx.olymshop.xyz/14741.zip",
+    "15482": "https://crx.olymshop.xyz/15482.zip",
+    "26520": "https://crx.olymshop.xyz/26520.zip",
+    "26651": "https://crx.olymshop.xyz/26651.zip",
+    "31095": "https://crx.olymshop.xyz/31095.zip",
+    "38664": "https://crx.olymshop.xyz/38664.zip",
+    "42221": "https://crx.olymshop.xyz/42221.zip",
+    "45029": "https://crx.olymshop.xyz/45029.zip",
+    "46068": "https://crx.olymshop.xyz/46068.zip",
+    "46983": "https://crx.olymshop.xyz/46983.zip",
+    "47316": "https://crx.olymshop.xyz/47316.zip",
+    "50368": "https://crx.olymshop.xyz/50368.zip",
+    "50525": "https://crx.olymshop.xyz/50525.zip",
+    "51155": "https://crx.olymshop.xyz/51155.zip",
+    "52144": "https://crx.olymshop.xyz/52144.zip",
+    "53412": "https://crx.olymshop.xyz/53412.zip",
+    "54211": "https://crx.olymshop.xyz/54211.zip",
+    "58648": "https://crx.olymshop.xyz/58648.zip",
+    "63850": "https://crx.olymshop.xyz/63850.zip",
+    "64604": "https://crx.olymshop.xyz/64604.zip",
+    "74637": "https://crx.olymshop.xyz/74637.zip",
+    "77446": "https://crx.olymshop.xyz/77446.zip",
+    "81839": "https://crx.olymshop.xyz/81839.zip",
+    "90466": "https://crx.olymshop.xyz/90466.zip",
+    "102404": "https://crx.olymshop.xyz/102404.zip",
+    "104388": "https://crx.olymshop.xyz/104388.zip",
+    "110964": "https://crx.olymshop.xyz/110964.zip",
+    "112742": "https://crx.olymshop.xyz/112742.zip",
+    "113029": "https://crx.olymshop.xyz/113029.zip",
+    "115489": "https://crx.olymshop.xyz/115489.zip",
+    "115987": "https://crx.olymshop.xyz/115987.zip",
+    "116240": "https://crx.olymshop.xyz/116240.zip",
+    "122799": "https://crx.olymshop.xyz/122799.zip",
+    "123260": "https://crx.olymshop.xyz/123260.zip"
+  },
+  "urlsWorkersDev": {
+    "12476": "https://crx-packs.forestcity.workers.dev/12476.zip",
+    "14741": "https://crx-packs.forestcity.workers.dev/14741.zip",
+    "15482": "https://crx-packs.forestcity.workers.dev/15482.zip",
+    "26520": "https://crx-packs.forestcity.workers.dev/26520.zip",
+    "26651": "https://crx-packs.forestcity.workers.dev/26651.zip",
+    "31095": "https://crx-packs.forestcity.workers.dev/31095.zip",
+    "38664": "https://crx-packs.forestcity.workers.dev/38664.zip",
+    "42221": "https://crx-packs.forestcity.workers.dev/42221.zip",
+    "45029": "https://crx-packs.forestcity.workers.dev/45029.zip",
+    "46068": "https://crx-packs.forestcity.workers.dev/46068.zip",
+    "46983": "https://crx-packs.forestcity.workers.dev/46983.zip",
+    "47316": "https://crx-packs.forestcity.workers.dev/47316.zip",
+    "50368": "https://crx-packs.forestcity.workers.dev/50368.zip",
+    "50525": "https://crx-packs.forestcity.workers.dev/50525.zip",
+    "51155": "https://crx-packs.forestcity.workers.dev/51155.zip",
+    "52144": "https://crx-packs.forestcity.workers.dev/52144.zip",
+    "53412": "https://crx-packs.forestcity.workers.dev/53412.zip",
+    "54211": "https://crx-packs.forestcity.workers.dev/54211.zip",
+    "58648": "https://crx-packs.forestcity.workers.dev/58648.zip",
+    "63850": "https://crx-packs.forestcity.workers.dev/63850.zip",
+    "64604": "https://crx-packs.forestcity.workers.dev/64604.zip",
+    "74637": "https://crx-packs.forestcity.workers.dev/74637.zip",
+    "77446": "https://crx-packs.forestcity.workers.dev/77446.zip",
+    "81839": "https://crx-packs.forestcity.workers.dev/81839.zip",
+    "90466": "https://crx-packs.forestcity.workers.dev/90466.zip",
+    "102404": "https://crx-packs.forestcity.workers.dev/102404.zip",
+    "104388": "https://crx-packs.forestcity.workers.dev/104388.zip",
+    "110964": "https://crx-packs.forestcity.workers.dev/110964.zip",
+    "112742": "https://crx-packs.forestcity.workers.dev/112742.zip",
+    "113029": "https://crx-packs.forestcity.workers.dev/113029.zip",
+    "115489": "https://crx-packs.forestcity.workers.dev/115489.zip",
+    "115987": "https://crx-packs.forestcity.workers.dev/115987.zip",
+    "116240": "https://crx-packs.forestcity.workers.dev/116240.zip",
+    "122799": "https://crx-packs.forestcity.workers.dev/122799.zip",
+    "123260": "https://crx-packs.forestcity.workers.dev/123260.zip"
+  },
+  "failed": [
+    {
+      "id": 30354,
+      "reason": "http_502:{\"error\":\"upstream empty body\",\"ms\":119}"
+    },
+    {
+      "id": 65374,
+      "reason": "http_502:{\"error\":\"upstream empty body\",\"ms\":137}"
+    },
+    {
+      "id": 31190,
+      "reason": "http_502:{\"error\":\"upstream empty body\",\"ms\":140}"
+    },
+    {
+      "id": 12427,
+      "reason": "http_502:{\"error\":\"upstream empty body\",\"ms\":61}"
+    },
+    {
+      "id": 15479,
+      "reason": "http_502:{\"error\":\"upstream empty body\",\"ms\":100}"
+    },
+    {
+      "id": 43586,
+      "reason": "http_502:{\"error\":\"upstream empty body\",\"ms\":126}"
+    },
+    {
+      "id": 47022,
+      "reason": "http_502:{\"error\":\"upstream empty body\",\"ms\":114}"
+    },
+    {
+      "id": 37953,
+      "reason": "http_502:{\"error\":\"upstream empty body\",\"ms\":94}"
+    },
+    {
+      "id": 53539,
+      "reason": "http_502:{\"error\":\"upstream empty body\",\"ms\":79}"
+    },
+    {
+      "id": 50526,
+      "reason": "http_502:{\"error\":\"upstream empty body\",\"ms\":105}"
+    },
+    {
+      "id": 11698,
+      "reason": "http_502:{\"error\":\"upstream empty body\",\"ms\":74}"
+    },
+    {
+      "id": 62009,
+      "reason": "http_502:{\"error\":\"upstream empty body\",\"ms\":71}"
+    },
+    {
+      "id": 18835,
+      "reason": "http_502:{\"error\":\"upstream empty body\",\"ms\":110}"
+    },
+    {
+      "id": 45131,
+      "reason": "http_502:{\"error\":\"upstream empty body\",\"ms\":79}"
+    },
+    {
+      "id": 45134,
+      "reason": "http_502:{\"error\":\"upstream empty body\",\"ms\":32}"
+    }
+  ]
+}
