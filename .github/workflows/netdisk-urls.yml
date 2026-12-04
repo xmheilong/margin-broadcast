@@ -1,8 +1,8 @@
 name: 网盘分享链接批量生成（临时手动）
 
 # 单次手动触发（两阶段方案之阶段1 CI）：
-#   读本仓库自带的 netdisk-targets.json（wt 生成的 top50 清单副本），
-#   逐条经 CF CRX URL → 百度离线上传 → share/set 建分享，
+#   读本仓库自带的 url-manifest.json（wt 产出的 35 条 crx.olymshop.xyz zip URL 副本），
+#   逐条经百度离线上传（cloud_dl 抓静态 zip）→ xpan list 拿 fs_id → share/set 建分享，
 #   产出 data/netdisk-urls.json 用自带 GITHUB_TOKEN commit 回**本仓库**并上传 artifact。
 # 阶段2（本地）：从本仓库 pull 出产出，代推到 web-tool data/（另行手动操作）。
 # 本工作流不含跨仓 push、不使用任何跨仓 PAT；实测完成后删除回退，不接入定时任务。
@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       limit:
-        description: '只处理前 N 条（0=全部 50；单条/小批实测用）'
+        description: '只处理前 N 条（0=全部 35；单条/小批实测用）'
         type: string
         default: '0'
 
@@ -30,15 +30,16 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: 校验 targets
+      - name: 校验 zip URL 清单
         run: |
           python - <<'PY'
           import json
-          p = "netdisk-targets.json"
-          d = json.load(open(p, encoding="utf-8"))
-          assert isinstance(d, list) and len(d) == 50, "targets 必须是 50 条数组"
-          assert all(x.get("id") is not None and x.get("chromeId") for x in d), "条目缺 id/chromeId"
-          print("targets OK: 50 条")
+          d = json.load(open("url-manifest.json", encoding="utf-8"))
+          urls = d.get("urls")
+          assert isinstance(urls, dict) and len(urls) == 35, "urls 必须是 35 条 dict"
+          assert all(str(v).startswith("https://crx.olymshop.xyz/") for v in urls.values()), "URL 非 crx.olymshop.xyz"
+          assert len(d.get("failed", [])) == 15, "wt 失败应 15 条"
+          print("zip URL OK: 35 条 + wt失败15")
           PY
 
       - name: 批量生成分享链接
@@ -50,33 +51,35 @@ jobs:
         run: |
           mkdir -p data
           python netdisk_urls_batch.py \
-            --targets netdisk-targets.json \
+            --targets url-manifest.json \
             --out data/netdisk-urls.json \
             --limit "$LIMIT"
 
-      - name: 校验产出（url/code 成对 + 失败清单∪产出=targets）
+      - name: 校验产出（url/code 成对 + 成功∪百度失败∪wt失败15=50）
         run: |
           python - <<'PY'
           import json
           d = json.load(open("data/netdisk-urls.json", encoding="utf-8"))
-          targets = json.load(open("netdisk-targets.json", encoding="utf-8"))
+          manifest = json.load(open("url-manifest.json", encoding="utf-8"))
           failed = json.load(open("data/netdisk-failed.json", encoding="utf-8"))
           assert isinstance(d, dict), "产出必须是对象 map"
           for k, v in d.items():
               assert isinstance(v, dict) and v.get("url", "").startswith("https://pan.baidu.com/"), "url 非法: " + k
               assert v.get("code"), "缺 code: " + k
-          # 一致性防线：产出 ⊆ targets（无多余/漂移 id）；
-          # 失败清单 id ∪ 产出 id = targets 全部 id（覆盖全部、无静默遗漏）。
-          want = {str(t["id"]) for t in targets}
+          # 一致性防线：产出 ⊆ wt 成功 URL（35）；
+          # 成功产出 ∪ 百度失败 ∪ wt失败15 = 50（覆盖全部、无静默遗漏）。
+          want_urls = {str(k) for k in manifest["urls"]}
           have = set(d.keys())
-          assert have <= want, "产出含 targets 以外的 id: {}".format(sorted(have - want)[:10])
-          fail_ids = {str(f["id"]) for f in failed}
-          union = have | fail_ids
-          assert union == want, "失败清单∪产出未覆盖 targets: 缺 {}".format(sorted(want - union)[:10])
-          overlap = have & fail_ids
+          assert have <= want_urls, "产出含 wt 成功清单以外的 id: {}".format(sorted(have - want_urls)[:10])
+          baidu_fail = {str(f["id"]) for f in failed}
+          wt_fail = {str(f["id"]) for f in manifest["failed"]}
+          union = have | baidu_fail | wt_fail
+          assert len(union) == 50 and union == (want_urls | wt_fail), "并集未覆盖 50 条: 缺 {}".format(
+              sorted((want_urls | wt_fail) - union)[:10])
+          overlap = have & baidu_fail
           assert not overlap, "同一 id 同时出现在产出与失败清单: {}".format(sorted(overlap)[:10])
-          print("产出 OK: 成功 {} 条、失败 {} 条，并集覆盖 targets 全部 {} 条".format(
-              len(d), len(failed), len(want)))
+          print("产出 OK: 成功 {} 条、百度失败 {} 条、wt失败 {} 条，并集覆盖 50 条".format(
+              len(d), len(failed), len(wt_fail)))
           PY
 
       - name: 上传产物（双保险）
