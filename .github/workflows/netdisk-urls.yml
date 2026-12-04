@@ -1,0 +1,96 @@
+name: 网盘分享链接批量生成（临时手动）
+
+# 单次手动触发（两阶段方案之阶段1 CI）：
+#   读本仓库自带的 netdisk-targets.json（wt 生成的 top50 清单副本），
+#   逐条经 CF CRX URL → 百度离线上传 → share/set 建分享，
+#   产出 data/netdisk-urls.json 用自带 GITHUB_TOKEN commit 回**本仓库**并上传 artifact。
+# 阶段2（本地）：从本仓库 pull 出产出，代推到 web-tool data/（另行手动操作）。
+# 本工作流不含跨仓 push、不使用任何跨仓 PAT；实测完成后删除回退，不接入定时任务。
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: '只处理前 N 条（0=全部 50；单条/小批实测用）'
+        type: string
+        default: '0'
+
+permissions:
+  contents: write   # 回写 data/netdisk-urls.json 到本仓库
+
+jobs:
+  netdisk-urls:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 校验 targets
+        run: |
+          python - <<'PY'
+          import json
+          p = "netdisk-targets.json"
+          d = json.load(open(p, encoding="utf-8"))
+          assert isinstance(d, list) and len(d) == 50, "targets 必须是 50 条数组"
+          assert all(x.get("id") is not None and x.get("chromeId") for x in d), "条目缺 id/chromeId"
+          print("targets OK: 50 条")
+          PY
+
+      - name: 批量生成分享链接
+        env:
+          BAIDU_BDUSS: ${{ secrets.BAIDU_BDUSS }}
+          BAIDU_STOKEN: ${{ secrets.BAIDU_STOKEN }}
+          BAIDU_CVSRF: ${{ secrets.BAIDU_CVSRF }}
+          LIMIT: ${{ inputs.limit }}
+        run: |
+          mkdir -p data
+          python netdisk_urls_batch.py \
+            --targets netdisk-targets.json \
+            --out data/netdisk-urls.json \
+            --limit "$LIMIT"
+
+      - name: 校验产出（url/code 成对 + 覆盖 targets 全部 id）
+        run: |
+          python - <<'PY'
+          import json
+          d = json.load(open("data/netdisk-urls.json", encoding="utf-8"))
+          targets = json.load(open("netdisk-targets.json", encoding="utf-8"))
+          assert isinstance(d, dict) and d, "产出必须是非空对象 map"
+          for k, v in d.items():
+              assert isinstance(v, dict) and v.get("url", "").startswith("https://pan.baidu.com/"), "url 非法: " + k
+              assert v.get("code"), "缺 code: " + k
+          # 一致性防线：产出 key 集合必须覆盖 targets 全部 id，
+          # 防止本仓库 targets 副本与 web-tool 原件漂移后静默遗漏。
+          want = {str(t["id"]) for t in targets}
+          have = set(d.keys())
+          missing = want - have
+          assert not missing, "产出未覆盖 targets 的 id: {}".format(sorted(missing)[:10])
+          assert have == want, "产出 id 与 targets 不一致: 多 {}".format(sorted(have - want)[:10])
+          print("产出 OK: {} 条，url/code 成对，覆盖 targets 全部 id".format(len(d)))
+          PY
+
+      - name: 上传产物（双保险）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: netdisk-urls
+          path: data/netdisk-urls.json
+          if-no-files-found: ignore
+
+      - name: 回写产出到本仓库
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/netdisk-urls.json
+          if git diff --staged --quiet; then
+            echo "产出无变化，跳过提交"
+          else
+            git commit -m "data: 网盘分享链接批量产出（top50）"
+            git push
+            echo "产出已回写 margin-broadcast 本仓库"
+          fi
