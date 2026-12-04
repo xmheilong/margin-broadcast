@@ -1,0 +1,69 @@
+name: 网盘落盘只读诊断（临时）
+
+# 临时只读诊断：查清百度离线 CRX 是否真正落盘。
+# 仅 xpan list 三个目录 + list_task 查指定 task 状态；
+# 不下单、不建分享、不改产出、不打印凭据、不碰 web-tool。
+# 诊断完成后删除本文件回退。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 只读诊断
+        env:
+          BAIDU_BDUSS: ${{ secrets.BAIDU_BDUSS }}
+          BAIDU_STOKEN: ${{ secrets.BAIDU_STOKEN }}
+          BAIDU_CVSRF: ${{ secrets.BAIDU_CVSRF }}
+        run: |
+          python - <<'PY'
+          import baidu_offline as B
+
+          def show_dir(label, dir_path):
+              try:
+                  d = B.baidu_get(B.XPAN_FILE_URL, {
+                      "method": "list", "dir": dir_path, "order": "name",
+                      "start": 0, "limit": 1000,
+                  })
+              except Exception as exc:
+                  print("{}: EXC={!r}".format(label, exc))
+                  return
+              errno = d.get("errno", 0)
+              names = [(f.get("server_filename") or f.get("name"), f.get("isdir"))
+                       for f in (d.get("list") or [])]
+              print("{}: errno={} count={}".format(label, errno, len(names)))
+              for nm, isdir in names[:40]:
+                  print("  {} {}".format("DIR " if int(isdir or 0) == 1 else "FILE", nm))
+
+          show_dir("DIR_ROOT", "/")
+          show_dir("DIR_CRX_TEST", "/apps/文件上传/crx-test")
+          show_dir("DIR_NETDISK_URLS", "/apps/文件上传/netdisk-urls")
+
+          # list_task：只查指定 task 的 status/error_code，不打印 source_url 等可能敏感字段
+          try:
+              d = B.baidu_get(B.CLOUD_DL_URL, {"method": "list_task"})
+              errno = d.get("errno", d.get("error_code"))
+              found = False
+              for t in (d.get("task_info") or []):
+                  if str(t.get("task_id")) == "6824029360":
+                      found = True
+                      print("TASK_6824029360: errno={} status={} error_code={} percent={}".format(
+                          errno, t.get("status"), t.get("error_code"), t.get("percent")))
+              if not found:
+                  print("TASK_6824029360: NOT_FOUND (已被清理或已完成)")
+          except Exception as exc:
+              print("LIST_TASK: EXC={!r}".format(exc))
+          PY
