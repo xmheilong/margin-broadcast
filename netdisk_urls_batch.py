@@ -10,10 +10,12 @@
       → share/set（period=30、pwd=1234）拿 shorturl
 （注：裸 cloud_dl_add+自写 wait 与直喂 CF URL 均实测落盘失败；resolve 失败即停不降级）
 产出：data/netdisk-urls.json —— 对象 map { "<id>": {"url": shorturl, "code": "1234"} }
+      仅含成功项；失败项绝不写入（wt 不给失败插件注入 netdiskUrl）。
+失败清单：data/netdisk-failed.json —— 数组 [{id,chromeId,reason}]，仅审计用，不污染产出。
 
 红线：
 - 单次、不批量重入、不新建目标清单以外的文件；
-- 每条间隔 >10 秒；任一步失败即停（不重试轰炸）；
+- 每条间隔 >10 秒；单条失败仅记录并跳过、不重试、继续下一条（不轰炸）；
 - 不打印任何 cookie/token/bdstoken；stdout 只含进度与 errno/shorturl；
 - period=30 链接保留、不 cancel；不接入每日定时任务。
 
@@ -106,7 +108,9 @@ def process_one(target):
 def main(argv=None):
     ap = argparse.ArgumentParser(description="top50 插件网盘分享链接批量生成")
     ap.add_argument("--targets", required=True, help="data/netdisk-targets.json 路径")
-    ap.add_argument("--out", required=True, help="data/netdisk-urls.json 输出路径")
+    ap.add_argument("--out", required=True, help="data/netdisk-urls.json 输出路径（仅成功项）")
+    ap.add_argument("--failed-out", default="data/netdisk-failed.json",
+                    help="失败清单输出路径，仅审计用，不污染产出")
     ap.add_argument("--limit", type=int, default=0, help="只处理前 N 条（0=全部；单次实测用）")
     args = ap.parse_args(argv)
 
@@ -120,28 +124,41 @@ def main(argv=None):
     log("[batch] 待处理 {} 条".format(len(targets)))
 
     out = {}
+    failed = []
     for i, t in enumerate(targets):
         if i > 0:
             log("[batch] 间隔 {}s ...".format(INTERVAL_SEC))
             time.sleep(INTERVAL_SEC)
         pid = t.get("id")
+        chrome_id = str(t.get("chromeId") or "")
         if pid is None:
-            print("::error::第 {} 条缺 id，失败即停".format(i + 1))
-            return 1
+            # 单条结构性错误同样只记录、跳过，不阻断后续
+            reason = "缺 id"
+            failed.append({"id": pid, "chromeId": chrome_id, "reason": reason})
+            log("[batch] ({}/{}) id=None 失败：{}（跳过）".format(i + 1, len(targets), reason))
+            continue
         log("[batch] ({}/{}) id={} chromeId={}".format(
-            i + 1, len(targets), pid, t.get("chromeId")))
+            i + 1, len(targets), pid, chrome_id))
         entry, err = process_one(t)
         if err:
-            print("::error::第 {} 条 id={} 失败：{}".format(i + 1, pid, err))
-            return 1
+            # 失败仅记录、不重试、继续下一条；失败项绝不写入产出
+            failed.append({"id": pid, "chromeId": chrome_id, "reason": err})
+            log("[batch] ({}/{}) id={} 失败：{}（跳过，不写入产出）".format(
+                i + 1, len(targets), pid, err))
+            continue
         # stdout 只含 errno 与 shorturl（成对写入 code，不额外打印提取码以外的信息）
         print("id={} errno={} shorturl={}".format(pid, entry["errno"], entry["url"]))
         out[str(pid)] = {"url": entry["url"], "code": entry["code"]}
 
+    # 产出只写成功项；失败清单独立文件，不污染 wt 消费的产出结构
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, indent=2)
         f.write("\n")
-    log("[batch] 完成，写出 {} 条到 {}".format(len(out), args.out))
+    with open(args.failed_out, "w", encoding="utf-8") as f:
+        json.dump(failed, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    log("[batch] 完成：成功 {} 条写入 {}；失败 {} 条写入 {}（未写入产出）".format(
+        len(out), args.out, len(failed), args.failed_out))
     return 0
 
 
