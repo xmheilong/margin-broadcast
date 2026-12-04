@@ -4,10 +4,11 @@
 
 输入：web-tool 仓库的 data/netdisk-targets.json
       数组，50 条 {"id": <int>, "chromeId": <32位字母>, "ratingCount": <int>}
-逐条：CF URL（tools.olymshop.xyz/crx/<chromeId>）
-      → 百度 cloud_dl 离线上传（不经 Runner 下载）
+逐条：crx_resolver 解析 chromeId → googleusercontent 真实 CRX 直链
+      → 百度 cloud_dl 离线上传（不经 Runner 下载，直链经实测可落盘）
       → xpan list 拿落盘文件 fs_id
       → share/set（period=30、pwd=1234）拿 shorturl
+（注：CF URL 直喂百度会落盘失败 list -9，故改用已验证的解析直链；resolve 失败即停不降级）
 产出：data/netdisk-urls.json —— 对象 map { "<id>": {"url": shorturl, "code": "1234"} }
 
 红线：
@@ -30,7 +31,6 @@ if BASE not in sys.path:
 
 import baidu_offline as B
 
-CF_BASE = "https://tools.olymshop.xyz/crx"
 REMOTE_BASE = "/apps/文件上传/netdisk-urls"
 PERIOD = "30"
 PWD = "1234"
@@ -54,10 +54,18 @@ def process_one(target):
     if not chrome_id:
         return None, "empty chromeId"
 
-    source_url = "{}/{}".format(CF_BASE, chrome_id)
     save_dir = "{}/{}".format(REMOTE_BASE, chrome_id)
 
-    # 1) 离线上传：把 CF 的 CRX 交给百度服务器直连拉取
+    # 1) 解析 chromeId → googleusercontent 真实 CRX 直链（已验证链路）。
+    #    不直喂 CF URL：实测 CF URL 被百度离线抓取失败（list -9）。
+    #    resolve 失败即停，不降级到 CF URL（那正是失败根因）。
+    import crx_resolver
+    r = crx_resolver.resolve_chrome_id(chrome_id)
+    if not r.get("ok") or not r.get("crx_url"):
+        return None, "resolve 失败: {}".format(r.get("error", "无 crx_url"))
+    source_url = r["crx_url"]
+
+    # 2) 离线上传：把真实 CRX 直链交给百度服务器直连拉取
     try:
         tid, _save_path = B.cloud_dl_add(source_url, save_dir, log_prefix=chrome_id[:8])
     except Exception as exc:
