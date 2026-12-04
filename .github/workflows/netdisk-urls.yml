@@ -54,24 +54,29 @@ jobs:
             --out data/netdisk-urls.json \
             --limit "$LIMIT"
 
-      - name: 校验产出（url/code 成对 + 覆盖 targets 全部 id）
+      - name: 校验产出（url/code 成对 + 失败清单∪产出=targets）
         run: |
           python - <<'PY'
           import json
           d = json.load(open("data/netdisk-urls.json", encoding="utf-8"))
           targets = json.load(open("netdisk-targets.json", encoding="utf-8"))
-          assert isinstance(d, dict) and d, "产出必须是非空对象 map"
+          failed = json.load(open("data/netdisk-failed.json", encoding="utf-8"))
+          assert isinstance(d, dict), "产出必须是对象 map"
           for k, v in d.items():
               assert isinstance(v, dict) and v.get("url", "").startswith("https://pan.baidu.com/"), "url 非法: " + k
               assert v.get("code"), "缺 code: " + k
-          # 一致性防线：产出 key 集合必须覆盖 targets 全部 id，
-          # 防止本仓库 targets 副本与 web-tool 原件漂移后静默遗漏。
+          # 一致性防线：产出 ⊆ targets（无多余/漂移 id）；
+          # 失败清单 id ∪ 产出 id = targets 全部 id（覆盖全部、无静默遗漏）。
           want = {str(t["id"]) for t in targets}
           have = set(d.keys())
-          missing = want - have
-          assert not missing, "产出未覆盖 targets 的 id: {}".format(sorted(missing)[:10])
-          assert have == want, "产出 id 与 targets 不一致: 多 {}".format(sorted(have - want)[:10])
-          print("产出 OK: {} 条，url/code 成对，覆盖 targets 全部 id".format(len(d)))
+          assert have <= want, "产出含 targets 以外的 id: {}".format(sorted(have - want)[:10])
+          fail_ids = {str(f["id"]) for f in failed}
+          union = have | fail_ids
+          assert union == want, "失败清单∪产出未覆盖 targets: 缺 {}".format(sorted(want - union)[:10])
+          overlap = have & fail_ids
+          assert not overlap, "同一 id 同时出现在产出与失败清单: {}".format(sorted(overlap)[:10])
+          print("产出 OK: 成功 {} 条、失败 {} 条，并集覆盖 targets 全部 {} 条".format(
+              len(d), len(failed), len(want)))
           PY
 
       - name: 上传产物（双保险）
@@ -79,7 +84,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: netdisk-urls
-          path: data/netdisk-urls.json
+          path: |
+            data/netdisk-urls.json
+            data/netdisk-failed.json
           if-no-files-found: ignore
 
       - name: 回写产出到本仓库
