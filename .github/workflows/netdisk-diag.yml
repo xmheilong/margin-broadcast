@@ -42,15 +42,18 @@ jobs:
                   print("{}: EXC={!r}".format(label, exc))
                   return
               errno = d.get("errno", 0)
-              names = [(f.get("server_filename") or f.get("name"), f.get("isdir"))
+              items = [(f.get("server_filename") or f.get("name"), f.get("isdir"), f.get("fs_id"))
                        for f in (d.get("list") or [])]
-              print("{}: errno={} count={}".format(label, errno, len(names)))
-              for nm, isdir in names[:40]:
-                  print("  {} {}".format("DIR " if int(isdir or 0) == 1 else "FILE", nm))
+              print("{}: errno={} count={}".format(label, errno, len(items)))
+              for nm, isdir, fsid in items[:40]:
+                  print("  {} fs_id={} {}".format(
+                      "DIR " if int(isdir or 0) == 1 else "FILE", fsid, nm))
 
           show_dir("DIR_ROOT", "/")
           show_dir("DIR_CRX_TEST", "/apps/文件上传/crx-test")
           show_dir("DIR_NETDISK_URLS", "/apps/文件上传/netdisk-urls")
+          show_dir("SUBDIR_LOWER", "/apps/文件上传/crx-test/dhdgffkkebhmkfjojejmpbldmpobfkfo")
+          show_dir("SUBDIR_UPPER", "/apps/文件上传/crx-test/DHDGFFKKEBHMKFJOJEJMPBLDMPOBFKFO_5_5_1_0")
 
           # list_task：只查指定 task 的 status/error_code，不打印 source_url 等可能敏感字段
           try:
