@@ -2,16 +2,13 @@
 # -*- coding: utf-8 -*-
 """批量生成网盘分享链接（海外 Runner 用，单次手动触发）。
 
-输入：web-tool 仓库的 data/netdisk-targets.json
-      数组，50 条 {"id": <int>, "chromeId": <32位字母>, "ratingCount": <int>}
-逐条：crx_download_test.run('baidu', chromeId) —— 复用已验证链路
-      （内部 resolve → build_job 带 version → sync_job 落盘与预检，CI 实测能真正落盘）
-      → 从结果 version_dir xpan list 拿文件 fs_id
-      → share/set（period=30、pwd=1234）拿 shorturl
-（注：裸 cloud_dl_add+自写 wait 与直喂 CF URL 均实测落盘失败；resolve 失败即停不降级）
+输入：web-tool 的 .data/zips/url-manifest.json —— 取 `urls` 字段（dict: {"<id>": "https://crx.olymshop.xyz/<id>.zip"}，35 条）。
+逐条：zip 公网 URL → 百度 cloud_dl 离线上传（服务端抓取，不经 Runner 下载）
+      → xpan list 落盘目录拿文件 fs_id → share/set（period=30、pwd=1234）拿 shorturl。
+      单条实测已验证：百度能抓 crx.olymshop.xyz 静态 zip 并落盘、无 504。
 产出：data/netdisk-urls.json —— 对象 map { "<id>": {"url": shorturl, "code": "1234"} }
       仅含成功项；失败项绝不写入（wt 不给失败插件注入 netdiskUrl）。
-失败清单：data/netdisk-failed.json —— 数组 [{id,chromeId,reason}]，仅审计用，不污染产出。
+失败清单：data/netdisk-failed.json —— 数组 [{id,reason}]，仅审计用，不污染产出。
 
 红线：
 - 单次、不批量重入、不新建目标清单以外的文件；
@@ -37,6 +34,7 @@ PERIOD = "30"
 PWD = "1234"
 INTERVAL_SEC = 12          # 每条间隔 >10 秒
 SHARE_URL = "https://pan.baidu.com/share/set"
+REMOTE_DIR = "/apps/文件上传/crx-test"   # 与单条实测一致；百度按 zip 文件名建子目录
 
 
 def log(msg):
@@ -50,39 +48,44 @@ def result_url(r):
 
 
 def process_one(target):
-    """处理单条 target，返回 (entry, err)。entry={"url","code"}；err 为 None 或简短原因。"""
-    chrome_id = str(target.get("chromeId") or "").strip()
-    if not chrome_id:
-        return None, "empty chromeId"
+    """处理单条 target={"id":..., "url":...}，返回 (entry, err)。"""
+    pid = target.get("id")
+    zip_url = str(target.get("url") or "").strip()
+    if not zip_url:
+        return None, "empty zip url"
 
-    # 1) 复用已验证的 crx_download_test.run：内部完成 resolve → 带 version 的
-    #    build_job → sync_job（含 xpan_list 预检 + 落盘判定）。CI 已实测能真正落盘。
-    #    不直喂 CF URL、不自己写 cloud_dl/wait（那些路径实测落盘失败）。
-    import crx_download_test as C
-    r = C.run("baidu", chrome_id=chrome_id)
-    if not r.get("ok"):
-        sub = r.get("error") or (r.get("result") or {}).get("message") or ""
-        return None, "crx_download_test.run 失败(stage={}): {}".format(r.get("stage"), sub)
-
-    # 2) 从 run 结果取落盘目录 version_dir（sync_job 返回），xpan list 拿文件 fs_id
-    version_dir = (r.get("result") or {}).get("version_dir")
-    if not version_dir:
-        return None, "run 未返回 version_dir"
+    # 1) 百度离线上传：让百度服务端抓取 crx.olymshop.xyz 静态 zip（不经 Runner 下载）
+    save_dir = "{}/{}".format(REMOTE_DIR, zip_url.rstrip("/").rsplit("/", 1)[-1])
     try:
-        data = B.baidu_get(B.XPAN_FILE_URL, {
-            "method": "list", "dir": version_dir, "order": "name",
-            "start": 0, "limit": 100,
-        })
+        tid, _save_path = B.cloud_dl_add(zip_url, REMOTE_DIR, log_prefix=str(pid))
     except Exception as exc:
-        return None, "list 请求异常: {!r}".format(exc)
-    if data.get("errno", 0) != 0:
-        return None, "list errno={}".format(data.get("errno"))
+        return None, "cloud_dl 下单异常: {!r}".format(exc)
+
+    # 2) 轮询落盘
+    ok, why = B.cloud_dl_wait([tid], log_prefix=str(pid))
+    if not ok:
+        return None, "离线下载失败: {}".format(why)
+
+    # 3) xpan list 落盘子目录拿文件 fs_id（百度按 zip 文件名建子目录）
+    #    优先 list save_dir；若该目录 list -9，回退 list REMOTE_DIR 找同名文件。
+    data = None
+    for d in (save_dir, REMOTE_DIR):
+        try:
+            r = B.baidu_get(B.XPAN_FILE_URL, {
+                "method": "list", "dir": d, "order": "name", "start": 0, "limit": 1000,
+            })
+        except Exception as exc:
+            return None, "list 请求异常: {!r}".format(exc)
+        if r.get("errno", 0) != 0:
+            continue
+        data = r
+        break
+    if data is None:
+        return None, "list 均失败（未落盘）"
     files = [f for f in (data.get("list") or []) if int(f.get("isdir", 0)) == 0]
-    if not files:
-        return None, "目录内无文件（未落盘）"
-    fs_id = files[0].get("fs_id")
+    fs_id = files[0].get("fs_id") if files else None
     if not fs_id:
-        return None, "文件无 fs_id"
+        return None, "未找到落盘文件或 fs_id"
 
     # 4) 建分享（网页端 cookie 鉴权，bdstoken 来自 BAIDU_CVSRF）
     form = {
@@ -100,14 +103,13 @@ def process_one(target):
     errno = r.get("errno", r.get("error_code"))
     shorturl = result_url(r)
     if errno != 0 or not shorturl:
-        # 只输出 errno，不回显响应体（避免泄露任何敏感信息）
         return None, "share errno={}".format(errno)
     return {"url": shorturl, "code": PWD, "errno": errno}, None
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="top50 插件网盘分享链接批量生成")
-    ap.add_argument("--targets", required=True, help="data/netdisk-targets.json 路径")
+    ap = argparse.ArgumentParser(description="top50 插件网盘分享链接批量生成（离线上传 zip URL）")
+    ap.add_argument("--targets", required=True, help="url-manifest.json 路径（取 urls 字段）")
     ap.add_argument("--out", required=True, help="data/netdisk-urls.json 输出路径（仅成功项）")
     ap.add_argument("--failed-out", default="data/netdisk-failed.json",
                     help="失败清单输出路径，仅审计用，不污染产出")
@@ -115,13 +117,16 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     with open(args.targets, encoding="utf-8") as f:
-        targets = json.load(f)
-    if not isinstance(targets, list):
-        print("::error::targets 非数组")
+        manifest = json.load(f)
+    url_map = manifest.get("urls") if isinstance(manifest, dict) else None
+    if not isinstance(url_map, dict) or not url_map:
+        print("::error::manifest 无 urls 字段或为空")
         return 2
+    # urls 字段：{"<id>": "https://crx.olymshop.xyz/<id>.zip"}，35 条
+    targets = [{"id": pid, "url": url} for pid, url in url_map.items()]
     if args.limit:
         targets = targets[:args.limit]
-    log("[batch] 待处理 {} 条".format(len(targets)))
+    log("[batch] 待处理 {} 条（crx.olymshop.xyz zip URL）".format(len(targets)))
 
     out = {}
     failed = []
@@ -130,27 +135,16 @@ def main(argv=None):
             log("[batch] 间隔 {}s ...".format(INTERVAL_SEC))
             time.sleep(INTERVAL_SEC)
         pid = t.get("id")
-        chrome_id = str(t.get("chromeId") or "")
-        if pid is None:
-            # 单条结构性错误同样只记录、跳过，不阻断后续
-            reason = "缺 id"
-            failed.append({"id": pid, "chromeId": chrome_id, "reason": reason})
-            log("[batch] ({}/{}) id=None 失败：{}（跳过）".format(i + 1, len(targets), reason))
-            continue
-        log("[batch] ({}/{}) id={} chromeId={}".format(
-            i + 1, len(targets), pid, chrome_id))
+        log("[batch] ({}/{}) id={}".format(i + 1, len(targets), pid))
         entry, err = process_one(t)
         if err:
-            # 失败仅记录、不重试、继续下一条；失败项绝不写入产出
-            failed.append({"id": pid, "chromeId": chrome_id, "reason": err})
+            failed.append({"id": pid, "reason": err})
             log("[batch] ({}/{}) id={} 失败：{}（跳过，不写入产出）".format(
                 i + 1, len(targets), pid, err))
             continue
-        # stdout 只含 errno 与 shorturl（成对写入 code，不额外打印提取码以外的信息）
         print("id={} errno={} shorturl={}".format(pid, entry["errno"], entry["url"]))
         out[str(pid)] = {"url": entry["url"], "code": entry["code"]}
 
-    # 产出只写成功项；失败清单独立文件，不污染 wt 消费的产出结构
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, indent=2)
         f.write("\n")
